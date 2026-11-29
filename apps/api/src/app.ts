@@ -111,6 +111,7 @@ import {
   withAuthLibraryFailures,
 } from "./auth/auth-library-failures.js";
 import { scimDirectory } from "./auth/directory-route.js";
+import { mountJobBridgeSsoRoute } from "./auth/jobbridge-sso-route.js";
 import { requestSessions } from "./auth/request-session.js";
 import { createAuthResponseAudit } from "./auth/security-audit.js";
 import { accountLifecycleHooks } from "./auth/session-hooks.js";
@@ -477,6 +478,7 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
     webOrigin: env.webOrigin,
     signupsEnabled: env.signupsEnabled,
     signupAllowlist: env.signupAllowlist,
+    embedCookies: env.embedCookies,
     admitsSignup: env.desktopStackToken ? localSignupAdmitter(env.desktopStackToken) : undefined,
     email,
     logger: authLibraryLogger("auth.request.failed"),
@@ -827,6 +829,16 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
         departure,
       ),
   });
+  if (env.jobBridgeSsoSecret) {
+    mountJobBridgeSsoRoute(app, {
+      prisma,
+      auth,
+      authSecret: env.authSecret,
+      authUrl: env.authUrl,
+      ssoSecret: env.jobBridgeSsoSecret,
+      embedCookies: env.embedCookies,
+    });
+  }
   app.on(["GET", "POST"], "/api/auth/*", async (c) => {
     const path = new URL(c.req.url).pathname.replace("/api/auth", "");
     if (isBlockedAuthPath(path)) {

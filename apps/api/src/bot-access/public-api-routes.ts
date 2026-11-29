@@ -145,6 +145,13 @@ export function mountPublicApiRoutes(app: Hono, access: BotAccess) {
     app.use(path, requestBodyLimit(MAX_PUBLIC_API_BODY_BYTES));
 
   app.get(
+    "/api/v1/whoami",
+    withCaller(access, taskError, async (c, caller) =>
+      c.json({ userId: caller.userId, spaceId: caller.spaceId }),
+    ),
+  );
+
+  app.get(
     "/api/v1/models",
     withCaller(access, openAiError, async (c, caller) =>
       c.json(modelList(await access.listBots(caller))),

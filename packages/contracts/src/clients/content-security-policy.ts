@@ -61,6 +61,8 @@ function serialize(directives: Record<string, string[]>) {
 export interface ContentSecurityPolicyExtensions {
   scriptSrc?: readonly string[];
   connectSrc?: readonly string[];
+  /** Explicit parent origins allowed to embed this app in an iframe (`RAKAZO_CSP_FRAME_ANCESTORS`). */
+  frameAncestors?: readonly string[];
   /** Allows the Crisp chat widget the paywall loads when `CRISP_WEBSITE_ID` is set. */
   crisp?: boolean;
 }
@@ -116,11 +118,39 @@ export function parseContentSecuritySources(setting: string, value: string | und
   return [...new Set(sources.map((source) => source.toLowerCase()))];
 }
 
+const LOCALHOST_FRAME_ANCESTOR = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::(\d{1,5}))?$/i;
+
+function validFrameAncestor(source: string) {
+  if (validSource(source)) return true;
+  const match = LOCALHOST_FRAME_ANCESTOR.exec(source);
+  const port = match?.[1];
+  return Boolean(match) && (port === undefined || (Number(port) >= 1 && Number(port) <= 65535));
+}
+
+/**
+ * Parses an operator's space- or comma-separated list of allowed `frame-ancestors` origins.
+ * Accepts `https://` origins (plus `http://localhost` / `http://127.0.0.1` for local dev).
+ */
+export function parseFrameAncestors(setting: string, value: string | undefined) {
+  const sources = (value ?? "").split(/[\s,]+/).filter(Boolean);
+  const invalid = sources.filter((source) => !validFrameAncestor(source));
+  if (invalid.length > 0) {
+    throw new Error(
+      `${setting} accepts only https:// or http://localhost origins. Invalid: ${invalid.join(" ")}`,
+    );
+  }
+  return [...new Set(sources.map((source) => source.toLowerCase()))];
+}
+
 export function appContentSecurityPolicy(extensions: ContentSecurityPolicyExtensions = {}) {
+  const frameAncestors = extensions.frameAncestors?.length
+    ? ["'self'", ...extensions.frameAncestors]
+    : ["'none'"];
   const directives: Record<string, string[]> = {
     ...APP_DIRECTIVES,
     "script-src": ["'self'", ...(extensions.scriptSrc ?? [])],
     "connect-src": ["'self'", ...(extensions.connectSrc ?? [])],
+    "frame-ancestors": frameAncestors,
   };
   if (extensions.crisp) {
     for (const [name, sources] of Object.entries(CRISP_DIRECTIVES)) {
@@ -132,8 +162,13 @@ export function appContentSecurityPolicy(extensions: ContentSecurityPolicyExtens
 
 export const APP_CONTENT_SECURITY_POLICY = appContentSecurityPolicy();
 
-// The shell's meta CSP cannot restrict framing; only the app may embed it.
-const HTML_VIEWER_CONTENT_SECURITY_POLICY = serialize({ "frame-ancestors": ["'self'"] });
+// The shell's meta CSP cannot restrict framing; only the app (and any operator-allowed embedding
+// ancestors) may frame it.
+function htmlViewerContentSecurityPolicy(frameAncestors?: readonly string[]) {
+  return serialize({
+    "frame-ancestors": frameAncestors?.length ? ["'self'", ...frameAncestors] : ["'self'"],
+  });
+}
 
 // Proxied responses keep their own headers; the screen proxy sets its own sandbox policy.
 const PASSTHROUGH_PREFIXES = ["/api", "/rpc", "/novnc"];
@@ -143,17 +178,21 @@ export function contentSecurityPolicyFor(
   pathname: string,
   appPolicy = APP_CONTENT_SECURITY_POLICY,
   screenPolicy?: EmbeddedComputerScreenPolicy,
+  frameAncestors?: readonly string[],
 ): string | null {
   if (
     PASSTHROUGH_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))
   )
     return null;
   if (pathname === HTML_VIEWER_PATH || pathname === MCP_APP_VIEWER_PATH)
-    return HTML_VIEWER_CONTENT_SECURITY_POLICY;
+    return htmlViewerContentSecurityPolicy(frameAncestors);
   // The nested runtime has an opaque ancestor, which cannot match 'self'. Its sandbox
   // policy still prevents access to the app even when visited directly.
   if (screenPolicy && pathname === COMPUTER_SCREEN_RUNTIME_PATH) return screenPolicy.runtime;
-  if (pathname.startsWith(COMPUTER_SCREEN_PREFIX))
-    return screenPolicy?.screen ?? "default-src 'none'; sandbox; frame-ancestors 'self'";
+  if (pathname.startsWith(COMPUTER_SCREEN_PREFIX)) {
+    if (screenPolicy?.screen) return screenPolicy.screen;
+    const allowed = frameAncestors?.length ? ["'self'", ...frameAncestors].join(" ") : "'self'";
+    return `default-src 'none'; sandbox; frame-ancestors ${allowed}`;
+  }
   return appPolicy;
 }

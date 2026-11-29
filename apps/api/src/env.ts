@@ -64,6 +64,10 @@ export interface AppEnv extends MessagingEnvironmentValues {
   social?: SocialAuthConfig;
   /** Bearer token the identity provider presents to provision accounts over SCIM. */
   scimBearerToken?: string;
+  /** Shared HMAC secret (>=32 chars) for Job Bridge signed single-use SSO launch tokens. */
+  jobBridgeSsoSecret?: string;
+  /** Emit SameSite=None; Secure; Partitioned session cookies on HTTPS for iframe embedding. */
+  embedCookies: boolean;
   nodeEnv: string;
   desktopStackToken?: string;
   databaseUrl: string;
@@ -272,6 +276,10 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const scimBearerToken = optional(source.SCIM_BEARER_TOKEN);
   if (scimBearerToken && (scimBearerToken.length < 32 || /\s/.test(scimBearerToken)))
     throw new Error("SCIM_BEARER_TOKEN must be at least 32 characters with no spaces");
+  const jobBridgeSsoSecret = optional(source.JOB_BRIDGE_SSO_SECRET);
+  if (jobBridgeSsoSecret && (jobBridgeSsoSecret.length < 32 || /\s/.test(jobBridgeSsoSecret)))
+    throw new Error("JOB_BRIDGE_SSO_SECRET must be at least 32 characters with no spaces");
+  const embedCookies = source.RAKAZO_EMBED_COOKIES === "true";
   const authSecret = resolveAuthSecret(source);
   const webOrigin = webOriginFromEnv(source);
   const sandboxProvider = resolveSandboxProvider(source);
@@ -284,6 +292,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     oidc,
     social,
     scimBearerToken,
+    jobBridgeSsoSecret,
+    embedCookies,
     nodeEnv: source.NODE_ENV ?? "",
     databaseUrl: required(source, "DATABASE_URL"),
     realtimeDatabaseUrl: source.REALTIME_DATABASE_URL ?? required(source, "DATABASE_URL"),

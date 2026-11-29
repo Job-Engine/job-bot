@@ -139,6 +139,8 @@ export interface AuthEnv {
   afterSignIn?: (userId: string, headers?: Headers) => Promise<void>;
   /** The operator provisions accounts from a directory over SCIM (see `createDirectory`). */
   directoryProvisioning?: boolean;
+  /** When true on HTTPS, issue session cookies as SameSite=None; Secure; Partitioned for iframe embedding. */
+  embedCookies?: boolean;
 }
 
 type AuthSession = { id: string; userId: string };
@@ -323,7 +325,18 @@ export function createAuth(prisma: PrismaClient, env: AuthEnv) {
       },
     },
     rateLimit: authRateLimitOptions(),
-    advanced: { ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] } },
+    advanced: {
+      ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] },
+      ...(env.embedCookies && env.baseURL.startsWith("https://")
+        ? {
+            defaultCookieAttributes: {
+              sameSite: "none",
+              secure: true,
+              partitioned: true,
+            },
+          }
+        : {}),
+    },
     socialProviders: {
       ...(google
         ? {

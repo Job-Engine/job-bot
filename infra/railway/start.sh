@@ -21,10 +21,12 @@ if [[ "${2:-railway}" == railway ]]; then
   export RAILWAY_ENVIRONMENT_ID
   RAILWAY_ENVIRONMENT_ID=$(node infra/railway/sandbox-environment.mjs)
 fi
-pnpm --filter @rakazo/api exec node dist/cli/bootstrap-owner.js
+if [[ -n "${OWNER_EMAIL:-}" ]]; then
+  pnpm --filter @rakazo/api exec node dist/cli/bootstrap-owner.js
+fi
 unset OWNER_PASSWORD
-# Personal template: registration is operator configuration, never an app-account permission.
-export SIGNUPS_ENABLED=false
+# Default registration closed unless explicitly enabled by operator env.
+export SIGNUPS_ENABLED="${SIGNUPS_ENABLED:-false}"
 
 # All processes share one volume; a failed process restarts the whole service.
 trap 'kill $(jobs -pr) 2>/dev/null || true; wait || true' EXIT
@@ -48,6 +50,7 @@ pnpm --filter @rakazo/worker start &
   throw new Error("API did not become ready");
 '
   exec env -u RAILWAY_API_TOKEN -u DATABASE_URL -u ENCRYPTION_KEY -u ENCRYPTION_MASTER_KEYS -u OBJECT_STORAGE_SECRET_ACCESS_KEY -u OBJECT_STORAGE_CERTIFICATE -u BETTER_AUTH_SECRET \
+    -u SCIM_BEARER_TOKEN -u JOB_BRIDGE_SSO_SECRET -u ANTHROPIC_API_KEY \
     -u BOAT_API_KEY -u BOAT_OAUTH_CLIENT_SECRET -u E2B_API_KEY -u DAYTONA_API_KEY \
     pnpm --filter @rakazo/web preview --host 0.0.0.0 --port 5173
 ) &

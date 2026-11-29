@@ -18,6 +18,7 @@ import {
   contentSecurityPolicyFor,
   parseContentSecuritySources,
   parseCrispWebsiteId,
+  parseFrameAncestors,
 } from "@rakazo/contracts/content-security-policy";
 import {
   safeScreenProxyResponseHeaders,
@@ -511,6 +512,10 @@ export function webServerSettings(read: (name: string) => string | undefined, lo
       ),
     publicOrigin: publicOrigin(read("RAKAZO_HOST")),
     imageTag: read("RAKAZO_IMAGE_TAG") ?? "edge",
+    frameAncestors: parseFrameAncestors(
+      "RAKAZO_CSP_FRAME_ANCESTORS",
+      read("RAKAZO_CSP_FRAME_ANCESTORS"),
+    ),
     appPolicy: appContentSecurityPolicy({
       scriptSrc: parseContentSecuritySources(
         "RAKAZO_CSP_SCRIPT_SRC",
@@ -519,6 +524,10 @@ export function webServerSettings(read: (name: string) => string | undefined, lo
       connectSrc: parseContentSecuritySources(
         "RAKAZO_CSP_CONNECT_SRC",
         read("RAKAZO_CSP_CONNECT_SRC"),
+      ),
+      frameAncestors: parseFrameAncestors(
+        "RAKAZO_CSP_FRAME_ANCESTORS",
+        read("RAKAZO_CSP_FRAME_ANCESTORS"),
       ),
       crisp: parseCrispWebsiteId(read("CRISP_WEBSITE_ID")) !== null,
     }),
@@ -539,8 +548,15 @@ export function attachPreviewMiddleware(
   const { middlewares } = server;
   middlewares.use((req, res, next) => {
     const pathname = req.url?.split("?", 1)[0] ?? "/";
-    if (pathname !== COMPUTER_SCREEN_RUNTIME_PATH) res.setHeader("x-frame-options", "SAMEORIGIN");
-    const policy = contentSecurityPolicyFor(pathname, settings.appPolicy, wuyingScreenPolicy);
+    if (pathname !== COMPUTER_SCREEN_RUNTIME_PATH && settings.frameAncestors.length === 0) {
+      res.setHeader("x-frame-options", "SAMEORIGIN");
+    }
+    const policy = contentSecurityPolicyFor(
+      pathname,
+      settings.appPolicy,
+      wuyingScreenPolicy,
+      settings.frameAncestors,
+    );
     if (policy) {
       res.setHeader("content-security-policy", policy);
       res.setHeader("reporting-endpoints", CSP_REPORTING_ENDPOINTS);
