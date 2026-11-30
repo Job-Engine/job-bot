@@ -10,6 +10,7 @@ const ISSUER = "job-bridge";
 const AUDIENCE = "job-bot-sso";
 const MAX_TOKEN_LIFETIME_SECONDS = 180;
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const BRIDGE_SESSION_MAX_AGE_SECONDS = 30 * 60;
 const JTI_VERIFICATION_IDENTIFIER = `jobbridge-sso-jti:${ISSUER}`;
 const JTI_RETENTION_SKEW_MS = 60_000;
 
@@ -164,6 +165,7 @@ async function exchangeJobBridgeSsoToken(
   token: string,
   ipAddress: string | null,
   userAgent: string | null,
+  sessionMaxAgeSeconds = SESSION_MAX_AGE_SECONDS,
 ): Promise<SsoExchangeResult> {
   const claims = verifyJobBridgeSsoToken(token, deps.ssoSecret);
   if (!claims) {
@@ -198,10 +200,10 @@ async function exchangeJobBridgeSsoToken(
   }
 
   const rawToken = randomBytes(32).toString("base64url");
-  const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000);
+  const expiresAt = new Date(Date.now() + sessionMaxAgeSeconds * 1000);
 
   // Ensure the user's personal Space exists before the locked session transaction.
-  // `bootstrapUserSpace` is idempotent and handles its own slug contention.
+  // Reuse an existing owned default Space first so pre-existing users keep their exact Space id.
   const precheckUser = await deps.prisma.user.findUnique({
     where: { id: scimRecord.userId },
     select: { id: true, deactivatedAt: true },
@@ -212,7 +214,18 @@ async function exchangeJobBridgeSsoToken(
     });
     return { ok: false, status: 403, message: "Account is deactivated" };
   }
-  const { spaceId } = await bootstrapUserSpace(deps.prisma, precheckUser);
+  const existingPersonalSpace = await deps.prisma.spaceMember.findFirst({
+    where: {
+      userId: precheckUser.id,
+      role: "owner",
+      space: { isDefault: true, deletingAt: null },
+    },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: { spaceId: true },
+  });
+  const spaceId = existingPersonalSpace
+    ? existingPersonalSpace.spaceId
+    : (await bootstrapUserSpace(deps.prisma, precheckUser)).spaceId;
 
   // Lock the user row and re-verify both SCIM active status and `deactivatedAt` in the
   // exact same transaction as session insertion, preventing a concurrent deactivation race.
@@ -294,6 +307,7 @@ export function mountJobBridgeSsoRoute(app: Hono, deps: JobBridgeSsoRouteDeps) {
       token,
       requestClientIp(c) ?? null,
       c.req.header("user-agent") ?? null,
+      SESSION_MAX_AGE_SECONDS,
     );
     if (!result.ok) {
       return c.text(result.message, result.status);
@@ -346,6 +360,7 @@ export function mountJobBridgeSsoRoute(app: Hono, deps: JobBridgeSsoRouteDeps) {
       token,
       requestClientIp(c) ?? null,
       c.req.header("user-agent") ?? null,
+      BRIDGE_SESSION_MAX_AGE_SECONDS,
     );
     if (!result.ok) {
       return c.json({ error: result.message }, result.status);

@@ -90,6 +90,22 @@ describe("bootstrapUserSpace", () => {
     expect(prefData.spaceId).toBe(spaceId);
     expect(prefData.userId).toBe("user-1");
   });
+  it("uses the full user id in the personal organization slug to avoid prefix collisions", async () => {
+    const prismaA = makePrisma({ id: "default", ownerUserId: null });
+    const prismaB = makePrisma({ id: "default", ownerUserId: null });
+    await bootstrapUserSpace(prismaA as unknown as PrismaClient, {
+      id: "sharedprefix0001-user-a",
+    });
+    await bootstrapUserSpace(prismaB as unknown as PrismaClient, {
+      id: "sharedprefix0001-user-b",
+    });
+
+    const slugA = prismaA.organization.create.mock.calls[0]![0].data.slug;
+    const slugB = prismaB.organization.create.mock.calls[0]![0].data.slug;
+    expect(slugA).toBe("user-sharedprefix0001-user-a");
+    expect(slugB).toBe("user-sharedprefix0001-user-b");
+    expect(slugA).not.toBe(slugB);
+  });
 });
 
 describe("bootstrapUserSpace concurrency", () => {

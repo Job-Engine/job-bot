@@ -179,8 +179,13 @@ export function organizationsRoutes(ctx: RouterContext) {
         ),
       },
       invitations: {
-        create: authed.organizations.invitations.create.handler(({ context, input }) =>
-          runAsSystem("invite someone to an organization", async () => {
+        create: authed.organizations.invitations.create.handler(({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Personal workspaces cannot invite other members",
+            });
+          }
+          return runAsSystem("invite someone to an organization", async () => {
             const invitation = await createOrganizationInvitation(deps.prisma, {
               organizationId: input.organizationId,
               userId: context.actor.userId,
@@ -205,8 +210,8 @@ export function organizationsRoutes(ctx: RouterContext) {
                 organizationInvitationEmail(invitation.email, { ...invitation, url }, locale),
               ));
             return { url, emailed };
-          }),
-        ),
+          });
+        }),
         cancel: authed.organizations.invitations.cancel.handler(({ context, input }) =>
           runAsSystem("cancel an organization invitation", async () => {
             const cancelled = await cancelOrganizationInvitation(deps.prisma, {
@@ -228,17 +233,27 @@ export function organizationsRoutes(ctx: RouterContext) {
           }),
         ),
         // The invitee is not a member yet, so these look the organization up by the invitation.
-        preview: authed.organizations.invitations.preview.handler(({ context, input }) =>
-          runAsSystem("preview an invitation for its invitee", () =>
+        preview: authed.organizations.invitations.preview.handler(({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Organization invitations are disabled for personal workspaces",
+            });
+          }
+          return runAsSystem("preview an invitation for its invitee", () =>
             previewOrganizationInvitation(deps.prisma, {
               invitationId: input.invitationId,
               userId: context.actor.userId,
               requireVerifiedEmail: Boolean(deps.email),
             }),
-          ),
-        ),
-        accept: authed.organizations.invitations.accept.handler(({ context, input }) =>
-          runAsSystem("join an organization by invitation", async () => {
+          );
+        }),
+        accept: authed.organizations.invitations.accept.handler(({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Organization invitations are disabled for personal workspaces",
+            });
+          }
+          return runAsSystem("join an organization by invitation", async () => {
             const joined = await acceptOrganizationInvitation(deps.prisma, {
               invitationId: input.invitationId,
               userId: context.actor.userId,
@@ -256,8 +271,8 @@ export function organizationsRoutes(ctx: RouterContext) {
             );
             void deps.events?.publishOrganizationChange?.(joined.organizationId);
             return { spaceId: joined.spaceId };
-          }),
-        ),
+          });
+        }),
       },
       remove: authed.organizations.remove.handler(({ context, input }) =>
         runAsSystem("delete an organization with its content", async () => {

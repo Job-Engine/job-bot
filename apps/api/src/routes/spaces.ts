@@ -168,8 +168,13 @@ export function spacesRoutes(ctx: RouterContext) {
             }),
           ),
         ),
-        add: authed.spaces.members.add.handler(({ context, input }) =>
-          asMemberOf(deps.prisma, context.actor, input.spaceId, async () => {
+        add: authed.spaces.members.add.handler(({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Personal workspaces cannot add other members",
+            });
+          }
+          return asMemberOf(deps.prisma, context.actor, input.spaceId, async () => {
             const added = await addSpaceMember(deps.prisma, {
               spaceId: input.spaceId,
               userId: context.actor.userId,
@@ -183,8 +188,8 @@ export function spacesRoutes(ctx: RouterContext) {
                 target: { type: "user", id: input.userId },
               });
             return { ok: true as const };
-          }),
-        ),
+          });
+        }),
         remove: authed.spaces.members.remove.handler(({ context, input }) =>
           asMemberOf(deps.prisma, context.actor, input.spaceId, async () => {
             const departure = await removeSpaceMember(deps.prisma, {
@@ -235,8 +240,13 @@ export function spacesRoutes(ctx: RouterContext) {
       invites: {
         // Ownership is checked inside. An email's daily limits count the security log, and its
         // language is the invitee's, neither of which a Space's scope can see.
-        create: authed.spaces.invites.create.handler(({ context, input }) =>
-          asMemberOf(deps.prisma, context.actor, input.spaceId, () =>
+        create: authed.spaces.invites.create.handler(({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Personal workspaces cannot invite other members",
+            });
+          }
+          return asMemberOf(deps.prisma, context.actor, input.spaceId, () =>
             runAsSystem("invite someone to a Space", async () => {
               const invite = await createSpaceInvite(deps.prisma, {
                 spaceId: input.spaceId,
@@ -269,16 +279,26 @@ export function spacesRoutes(ctx: RouterContext) {
                 ...(input.email ? { emailed } : {}),
               };
             }),
-          ),
-        ),
+          );
+        }),
         // The invitee is not a member yet, so these look the Space up by the link alone.
-        preview: authed.spaces.invites.preview.handler(({ context, input }) =>
-          previewSpaceInvite(deps.prisma, {
+        preview: authed.spaces.invites.preview.handler(({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Space invitations are disabled for personal workspaces",
+            });
+          }
+          return previewSpaceInvite(deps.prisma, {
             token: input.token,
             userId: context.actor.userId,
-          }),
-        ),
+          });
+        }),
         accept: authed.spaces.invites.accept.handler(async ({ context, input }) => {
+          if (deps.env.jobBridgeSsoEnabled) {
+            throw new ORPCError("FORBIDDEN", {
+              message: "Space invitations are disabled for personal workspaces",
+            });
+          }
           const accepted = await acceptSpaceInvite(deps.prisma, {
             token: input.token,
             userId: context.actor.userId,

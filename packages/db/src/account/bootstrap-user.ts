@@ -99,11 +99,12 @@ export async function bootstrapUserSpace(
   user: { id: string },
 ): Promise<{ spaceId: string }> {
   // Concurrent bootstraps for the same user (e.g. overlapping first phone inbounds) share the slug.
+  // Use the full user id so two accounts sharing a prefix never collide onto one organization.
   const spaceId = await createOrganizationWithDefaultSpace(prisma, {
     userId: user.id,
     orgId: newId(),
     name: "Personal",
-    slug: `user-${user.id.slice(0, 12)}`,
+    slug: `user-${user.id}`,
   });
   await prisma.deploymentSettings.upsert({
     where: { id: "default" },
