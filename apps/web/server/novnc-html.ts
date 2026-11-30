@@ -221,9 +221,10 @@ export function injectNovncStorageShim(
   else observe();
 })();
 </script>`;
-  return html.includes("<head>")
-    ? html.replace("<head>", `<head>${shim}`)
-    : html.replace(/<script\b/i, `${shim}<script`);
+  const renamed = html.replace(/<title>\s*Rakazo computer\s*<\/title>/i, "<title>Job Bot computer</title>");
+  return renamed.includes("<head>")
+    ? renamed.replace("<head>", `<head>${shim}`)
+    : renamed.replace(/<script\b/i, `${shim}<script`);
 }
 
 /** Read a noVNC document with a hard cap, and fail if the upstream ends without `end`. */

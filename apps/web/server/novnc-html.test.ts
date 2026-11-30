@@ -62,6 +62,14 @@ describe("noVNC storage shim gate", () => {
     expect(bare.indexOf("localStorage")).toBeLessThan(bare.indexOf('src="app.js"'));
   });
 
+  it("renames the default Rakazo computer title to Job Bot computer", () => {
+    const renamed = injectNovncStorageShim("<html><head><title>Rakazo computer</title></head>");
+    expect(renamed).toContain("<title>Job Bot computer</title>");
+    expect(renamed).not.toContain("Rakazo computer");
+    const custom = injectNovncStorageShim("<html><head><title>Custom screen</title></head>");
+    expect(custom).toContain("<title>Custom screen</title>");
+  });
+
   it("hides noVNC's status bar, and its side panel while the screen is view only", () => {
     const view = injectNovncStorageShim("<head>", { viewOnly: true });
     const control = injectNovncStorageShim("<head>");
