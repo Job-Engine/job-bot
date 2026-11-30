@@ -149,9 +149,133 @@ export interface JobBridgeSsoRouteDeps {
   embedCookies: boolean;
 }
 
+type SsoExchangeResult =
+  | {
+      ok: true;
+      signedToken: string;
+      userId: string;
+      spaceId: string;
+      expiresAt: Date;
+    }
+  | { ok: false; status: 401 | 403; message: string };
+
+async function exchangeJobBridgeSsoToken(
+  deps: JobBridgeSsoRouteDeps,
+  token: string,
+  ipAddress: string | null,
+  userAgent: string | null,
+): Promise<SsoExchangeResult> {
+  const claims = verifyJobBridgeSsoToken(token, deps.ssoSecret);
+  if (!claims) {
+    return { ok: false, status: 401, message: "Invalid or expired Job Bridge sign-in token" };
+  }
+
+  const consumed = await consumeJtiAtomically(deps.prisma, claims);
+  if (!consumed) {
+    return { ok: false, status: 401, message: "Invalid or expired Job Bridge sign-in token" };
+  }
+
+  const scimMatches = await deps.prisma.scimUser.findMany({
+    where: { externalId: claims.sub },
+    select: { id: true, userId: true, active: true },
+    take: 2,
+  });
+
+  if (scimMatches.length !== 1) {
+    getLogger().warn("jobbridge.sso.scim_identity_mismatch", {
+      "jobbridge.sub": claims.sub,
+      "scim.matches": scimMatches.length,
+    });
+    return { ok: false, status: 403, message: "Account is not provisioned for Job Bot" };
+  }
+
+  const scimRecord = scimMatches[0]!;
+  if (!scimRecord.active) {
+    getLogger().warn("jobbridge.sso.scim_inactive_blocked", {
+      "user.id": scimRecord.userId,
+    });
+    return { ok: false, status: 403, message: "Account is deactivated" };
+  }
+
+  const rawToken = randomBytes(32).toString("base64url");
+  const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000);
+
+  // Ensure the user's personal Space exists before the locked session transaction.
+  // `bootstrapUserSpace` is idempotent and handles its own slug contention.
+  const precheckUser = await deps.prisma.user.findUnique({
+    where: { id: scimRecord.userId },
+    select: { id: true, deactivatedAt: true },
+  });
+  if (!precheckUser || precheckUser.deactivatedAt) {
+    getLogger().warn("jobbridge.sso.deactivated_user_blocked", {
+      "user.id": scimRecord.userId,
+    });
+    return { ok: false, status: 403, message: "Account is deactivated" };
+  }
+  const { spaceId } = await bootstrapUserSpace(deps.prisma, precheckUser);
+
+  // Lock the user row and re-verify both SCIM active status and `deactivatedAt` in the
+  // exact same transaction as session insertion, preventing a concurrent deactivation race.
+  const sessionCreated = await deps.prisma.$transaction(async (tx) => {
+    const lockedUsers = await tx.$queryRaw<
+      Array<{ id: string; emailVerified: boolean; name: string; deactivatedAt: Date | null }>
+    >`SELECT "id", "emailVerified", "name", "deactivatedAt" FROM "user" WHERE "id" = ${scimRecord.userId} FOR UPDATE`;
+    const lockedUser = lockedUsers[0];
+    if (!lockedUser || lockedUser.deactivatedAt) {
+      return false;
+    }
+
+    const freshScim = await tx.scimUser.findUnique({
+      where: { id: scimRecord.id },
+      select: { active: true, userId: true },
+    });
+    if (!freshScim?.active || freshScim.userId !== lockedUser.id) {
+      return false;
+    }
+
+    if (!lockedUser.emailVerified || !lockedUser.name) {
+      await tx.user.update({
+        where: { id: lockedUser.id },
+        data: {
+          emailVerified: true,
+          ...(lockedUser.name ? {} : { name: claims.name }),
+        },
+      });
+    }
+
+    await tx.session.create({
+      data: {
+        id: randomUUID(),
+        token: rawToken,
+        userId: lockedUser.id,
+        expiresAt,
+        ipAddress,
+        userAgent,
+      },
+    });
+    return true;
+  });
+
+  if (!sessionCreated) {
+    getLogger().warn("jobbridge.sso.deactivated_during_exchange", {
+      "user.id": scimRecord.userId,
+    });
+    return { ok: false, status: 403, message: "Account is deactivated" };
+  }
+
+  const signature = createHmac("sha256", deps.authSecret).update(rawToken).digest("base64");
+  return {
+    ok: true,
+    signedToken: `${rawToken}.${signature}`,
+    userId: scimRecord.userId,
+    spaceId,
+    expiresAt,
+  };
+}
+
 /**
- * Signed single-use SSO launch exchange for Job Bridge (`/api/auth/jobbridge-sso`).
- * Only mounted when `JOB_BRIDGE_SSO_SECRET` is configured.
+ * Signed single-use SSO launch exchange for Job Bridge (`/api/auth/jobbridge-sso` and
+ * `/api/auth/jobbridge-session`). Only mounted when `JOB_BRIDGE_SSO_SECRET` is configured.
  * Runs under `SYSTEM_CONTEXT_PATHS` (`/api/auth/*`) so Prisma operates with system RLS bypass.
  *
  * Identity binding: resolves strictly through a unique active `ScimUser` record whose
@@ -165,108 +289,17 @@ export function mountJobBridgeSsoRoute(app: Hono, deps: JobBridgeSsoRouteDeps) {
     c.header("referrer-policy", "no-referrer");
 
     const token = c.req.query("token") ?? "";
-    const claims = verifyJobBridgeSsoToken(token, deps.ssoSecret);
-    if (!claims) {
-      return c.text("Invalid or expired Job Bridge sign-in token", 401);
+    const result = await exchangeJobBridgeSsoToken(
+      deps,
+      token,
+      requestClientIp(c) ?? null,
+      c.req.header("user-agent") ?? null,
+    );
+    if (!result.ok) {
+      return c.text(result.message, result.status);
     }
 
-    const consumed = await consumeJtiAtomically(deps.prisma, claims);
-    if (!consumed) {
-      return c.text("Invalid or expired Job Bridge sign-in token", 401);
-    }
-
-    const scimMatches = await deps.prisma.scimUser.findMany({
-      where: { externalId: claims.sub },
-      select: { id: true, userId: true, active: true },
-      take: 2,
-    });
-
-    if (scimMatches.length !== 1) {
-      getLogger().warn("jobbridge.sso.scim_identity_mismatch", {
-        "jobbridge.sub": claims.sub,
-        "scim.matches": scimMatches.length,
-      });
-      return c.text("Account is not provisioned for Job Bot", 403);
-    }
-
-    const scimRecord = scimMatches[0]!;
-    if (!scimRecord.active) {
-      getLogger().warn("jobbridge.sso.scim_inactive_blocked", {
-        "user.id": scimRecord.userId,
-      });
-      return c.text("Account is deactivated", 403);
-    }
-
-    const rawToken = randomBytes(32).toString("base64url");
-    const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000);
-    const ipAddress = requestClientIp(c) ?? null;
-    const userAgent = c.req.header("user-agent") ?? null;
-
-    // Ensure the user's personal Space exists before the locked session transaction.
-    // `bootstrapUserSpace` is idempotent and handles its own slug contention.
-    const precheckUser = await deps.prisma.user.findUnique({
-      where: { id: scimRecord.userId },
-      select: { id: true, deactivatedAt: true },
-    });
-    if (!precheckUser || precheckUser.deactivatedAt) {
-      getLogger().warn("jobbridge.sso.deactivated_user_blocked", {
-        "user.id": scimRecord.userId,
-      });
-      return c.text("Account is deactivated", 403);
-    }
-    await bootstrapUserSpace(deps.prisma, precheckUser);
-
-    // Lock the user row and re-verify both SCIM active status and `deactivatedAt` in the
-    // exact same transaction as session insertion, preventing a concurrent deactivation race.
-    const sessionCreated = await deps.prisma.$transaction(async (tx) => {
-      const lockedUsers = await tx.$queryRaw<
-        Array<{ id: string; emailVerified: boolean; name: string; deactivatedAt: Date | null }>
-      >`SELECT "id", "emailVerified", "name", "deactivatedAt" FROM "user" WHERE "id" = ${scimRecord.userId} FOR UPDATE`;
-      const lockedUser = lockedUsers[0];
-      if (!lockedUser || lockedUser.deactivatedAt) {
-        return false;
-      }
-
-      const freshScim = await tx.scimUser.findUnique({
-        where: { id: scimRecord.id },
-        select: { active: true, userId: true },
-      });
-      if (!freshScim?.active || freshScim.userId !== lockedUser.id) {
-        return false;
-      }
-
-      if (!lockedUser.emailVerified || !lockedUser.name) {
-        await tx.user.update({
-          where: { id: lockedUser.id },
-          data: {
-            emailVerified: true,
-            ...(lockedUser.name ? {} : { name: claims.name }),
-          },
-        });
-      }
-
-      await tx.session.create({
-        data: {
-          id: randomUUID(),
-          token: rawToken,
-          userId: lockedUser.id,
-          expiresAt,
-          ipAddress,
-          userAgent,
-        },
-      });
-      return true;
-    });
-
-    if (!sessionCreated) {
-      getLogger().warn("jobbridge.sso.deactivated_during_exchange", {
-        "user.id": scimRecord.userId,
-      });
-      return c.text("Account is deactivated", 403);
-    }
-
-    const signature = createHmac("sha256", deps.authSecret).update(rawToken).digest("base64");
-    const signedCookieValue = encodeURIComponent(`${rawToken}.${signature}`);
+    const signedCookieValue = encodeURIComponent(result.signedToken);
     const authCtx = await deps.auth.$context;
     const cookieName = authCtx.authCookies.sessionToken.name;
     const isHttps = deps.authUrl.startsWith("https://");
@@ -287,5 +320,42 @@ export function mountJobBridgeSsoRoute(app: Hono, deps: JobBridgeSsoRouteDeps) {
 
     // Always redirect to root — avoids open redirect vectors from untrusted query parameters.
     return c.redirect("/", 302);
+  });
+
+  app.post("/api/auth/jobbridge-session", async (c) => {
+    c.header("cache-control", "no-store");
+    c.header("referrer-policy", "no-referrer");
+
+    let token = "";
+    const authHeader = c.req.header("authorization") ?? "";
+    if (authHeader.startsWith("Bearer ")) {
+      token = authHeader.slice("Bearer ".length).trim();
+    } else {
+      try {
+        const body = (await c.req.json()) as { token?: unknown };
+        if (typeof body?.token === "string") {
+          token = body.token;
+        }
+      } catch {
+        return c.json({ error: "Invalid request body" }, 400);
+      }
+    }
+
+    const result = await exchangeJobBridgeSsoToken(
+      deps,
+      token,
+      requestClientIp(c) ?? null,
+      c.req.header("user-agent") ?? null,
+    );
+    if (!result.ok) {
+      return c.json({ error: result.message }, result.status);
+    }
+
+    return c.json({
+      token: result.signedToken,
+      userId: result.userId,
+      spaceId: result.spaceId,
+      expiresAt: result.expiresAt.toISOString(),
+    });
   });
 }
