@@ -190,8 +190,11 @@ export function contentSecurityPolicyFor(
   // policy still prevents access to the app even when visited directly.
   if (screenPolicy && pathname === COMPUTER_SCREEN_RUNTIME_PATH) return screenPolicy.runtime;
   if (pathname.startsWith(COMPUTER_SCREEN_PREFIX)) {
-    if (screenPolicy?.screen) return screenPolicy.screen;
     const allowed = frameAncestors?.length ? ["'self'", ...frameAncestors].join(" ") : "'self'";
+    if (screenPolicy?.screen) {
+      if (!frameAncestors?.length) return screenPolicy.screen;
+      return screenPolicy.screen.replace(/\bframe-ancestors\s+'self'/, `frame-ancestors ${allowed}`);
+    }
     return `default-src 'none'; sandbox; frame-ancestors ${allowed}`;
   }
   return appPolicy;

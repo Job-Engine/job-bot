@@ -10,7 +10,8 @@ const ISSUER = "job-bridge";
 const AUDIENCE = "job-bot-sso";
 const MAX_TOKEN_LIFETIME_SECONDS = 180;
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
-const MAX_USED_JTI_ENTRIES = 10_000;
+const JTI_VERIFICATION_IDENTIFIER = `jobbridge-sso-jti:${ISSUER}`;
+const JTI_RETENTION_SKEW_MS = 60_000;
 
 interface JobBridgeSsoPayload {
   iss?: unknown;
@@ -93,11 +94,49 @@ export function verifyJobBridgeSsoToken(
   };
 }
 
-function safeNextPath(nextParam: string | undefined): string {
-  if (!nextParam) return "/";
-  const trimmed = nextParam.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "/";
-  return trimmed;
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "P2002"
+  );
+}
+
+/**
+ * Atomically records `(issuer, jti)` in the shared Postgres `verification` table
+ * so single-use replay protection holds across restarts and multiple replicas.
+ */
+async function consumeJtiAtomically(
+  prisma: PrismaClient,
+  claims: VerifiedJobBridgeSsoClaims,
+): Promise<boolean> {
+  const expiresAt = new Date(claims.exp * 1000 + JTI_RETENTION_SKEW_MS);
+  try {
+    await prisma.verification.create({
+      data: {
+        id: `${JTI_VERIFICATION_IDENTIFIER}:${claims.jti}`,
+        identifier: JTI_VERIFICATION_IDENTIFIER,
+        value: claims.sub,
+        expiresAt,
+      },
+    });
+  } catch (error) {
+    if (isUniqueConstraintError(error)) return false;
+    throw error;
+  }
+
+  // Opportunistic cleanup of expired JTI rows; never blocks or fails sign-in.
+  void prisma.verification
+    .deleteMany({
+      where: {
+        identifier: JTI_VERIFICATION_IDENTIFIER,
+        expiresAt: { lt: new Date() },
+      },
+    })
+    .catch(() => undefined);
+
+  return true;
 }
 
 export interface JobBridgeSsoRouteDeps {
@@ -113,73 +152,117 @@ export interface JobBridgeSsoRouteDeps {
  * Signed single-use SSO launch exchange for Job Bridge (`/api/auth/jobbridge-sso`).
  * Only mounted when `JOB_BRIDGE_SSO_SECRET` is configured.
  * Runs under `SYSTEM_CONTEXT_PATHS` (`/api/auth/*`) so Prisma operates with system RLS bypass.
+ *
+ * Identity binding: resolves strictly through a unique active `ScimUser` record whose
+ * `externalId` matches the signed Job Bridge user UUID (`claims.sub`) — never by email —
+ * and checks active status + inserts the session inside a single locked transaction so
+ * concurrent SCIM deactivation cannot race with session creation.
  */
 export function mountJobBridgeSsoRoute(app: Hono, deps: JobBridgeSsoRouteDeps) {
-  const usedJtis = new Map<string, number>();
-
-  function consumeJti(jti: string, expSeconds: number): boolean {
-    const nowMs = Date.now();
-    for (const [seenJti, expiresAtMs] of usedJtis) {
-      if (expiresAtMs <= nowMs) usedJtis.delete(seenJti);
-    }
-    if (usedJtis.has(jti)) return false;
-    if (usedJtis.size >= MAX_USED_JTI_ENTRIES) {
-      const oldest = usedJtis.keys().next().value;
-      if (oldest) usedJtis.delete(oldest);
-    }
-    usedJtis.set(jti, expSeconds * 1000 + 60_000);
-    return true;
-  }
-
   app.get("/api/auth/jobbridge-sso", async (c) => {
     c.header("cache-control", "no-store");
     c.header("referrer-policy", "no-referrer");
 
     const token = c.req.query("token") ?? "";
     const claims = verifyJobBridgeSsoToken(token, deps.ssoSecret);
-    if (!claims || !consumeJti(claims.jti, claims.exp)) {
+    if (!claims) {
       return c.text("Invalid or expired Job Bridge sign-in token", 401);
     }
 
-    const existing = await deps.prisma.user.findUnique({
-      where: { email: claims.email },
+    const consumed = await consumeJtiAtomically(deps.prisma, claims);
+    if (!consumed) {
+      return c.text("Invalid or expired Job Bridge sign-in token", 401);
+    }
+
+    const scimMatches = await deps.prisma.scimUser.findMany({
+      where: { externalId: claims.sub },
+      select: { id: true, userId: true, active: true },
+      take: 2,
     });
 
-    if (existing?.deactivatedAt) {
-      getLogger().warn("jobbridge.sso.deactivated_user_blocked", { "user.id": existing.id });
+    if (scimMatches.length !== 1) {
+      getLogger().warn("jobbridge.sso.scim_identity_mismatch", {
+        "jobbridge.sub": claims.sub,
+        "scim.matches": scimMatches.length,
+      });
+      return c.text("Account is not provisioned for Job Bot", 403);
+    }
+
+    const scimRecord = scimMatches[0]!;
+    if (!scimRecord.active) {
+      getLogger().warn("jobbridge.sso.scim_inactive_blocked", {
+        "user.id": scimRecord.userId,
+      });
       return c.text("Account is deactivated", 403);
     }
 
-    const user = existing
-      ? existing.emailVerified
-        ? existing
-        : await deps.prisma.user.update({
-            where: { id: existing.id },
-            data: { emailVerified: true, ...(existing.name ? {} : { name: claims.name }) },
-          })
-      : await deps.prisma.user.create({
-          data: {
-            id: randomUUID(),
-            email: claims.email,
-            name: claims.name,
-            emailVerified: true,
-          },
-        });
-
-    await bootstrapUserSpace(deps.prisma, user);
-
     const rawToken = randomBytes(32).toString("base64url");
     const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000);
-    await deps.prisma.session.create({
-      data: {
-        id: randomUUID(),
-        token: rawToken,
-        userId: user.id,
-        expiresAt,
-        ipAddress: requestClientIp(c) ?? null,
-        userAgent: c.req.header("user-agent") ?? null,
-      },
+    const ipAddress = requestClientIp(c) ?? null;
+    const userAgent = c.req.header("user-agent") ?? null;
+
+    // Ensure the user's personal Space exists before the locked session transaction.
+    // `bootstrapUserSpace` is idempotent and handles its own slug contention.
+    const precheckUser = await deps.prisma.user.findUnique({
+      where: { id: scimRecord.userId },
+      select: { id: true, deactivatedAt: true },
     });
+    if (!precheckUser || precheckUser.deactivatedAt) {
+      getLogger().warn("jobbridge.sso.deactivated_user_blocked", {
+        "user.id": scimRecord.userId,
+      });
+      return c.text("Account is deactivated", 403);
+    }
+    await bootstrapUserSpace(deps.prisma, precheckUser);
+
+    // Lock the user row and re-verify both SCIM active status and `deactivatedAt` in the
+    // exact same transaction as session insertion, preventing a concurrent deactivation race.
+    const sessionCreated = await deps.prisma.$transaction(async (tx) => {
+      const lockedUsers = await tx.$queryRaw<
+        Array<{ id: string; emailVerified: boolean; name: string; deactivatedAt: Date | null }>
+      >`SELECT "id", "emailVerified", "name", "deactivatedAt" FROM "user" WHERE "id" = ${scimRecord.userId} FOR UPDATE`;
+      const lockedUser = lockedUsers[0];
+      if (!lockedUser || lockedUser.deactivatedAt) {
+        return false;
+      }
+
+      const freshScim = await tx.scimUser.findUnique({
+        where: { id: scimRecord.id },
+        select: { active: true, userId: true },
+      });
+      if (!freshScim?.active || freshScim.userId !== lockedUser.id) {
+        return false;
+      }
+
+      if (!lockedUser.emailVerified || !lockedUser.name) {
+        await tx.user.update({
+          where: { id: lockedUser.id },
+          data: {
+            emailVerified: true,
+            ...(lockedUser.name ? {} : { name: claims.name }),
+          },
+        });
+      }
+
+      await tx.session.create({
+        data: {
+          id: randomUUID(),
+          token: rawToken,
+          userId: lockedUser.id,
+          expiresAt,
+          ipAddress,
+          userAgent,
+        },
+      });
+      return true;
+    });
+
+    if (!sessionCreated) {
+      getLogger().warn("jobbridge.sso.deactivated_during_exchange", {
+        "user.id": scimRecord.userId,
+      });
+      return c.text("Account is deactivated", 403);
+    }
 
     const signature = createHmac("sha256", deps.authSecret).update(rawToken).digest("base64");
     const signedCookieValue = encodeURIComponent(`${rawToken}.${signature}`);
@@ -201,7 +284,7 @@ export function mountJobBridgeSsoRoute(app: Hono, deps: JobBridgeSsoRouteDeps) {
     }
     c.header("set-cookie", cookieParts.join("; "), { append: true });
 
-    const nextPath = safeNextPath(c.req.query("next"));
-    return c.redirect(nextPath, 302);
+    // Always redirect to root — avoids open redirect vectors from untrusted query parameters.
+    return c.redirect("/", 302);
   });
 }

@@ -279,9 +279,15 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const jobBridgeSsoSecret = optional(source.JOB_BRIDGE_SSO_SECRET);
   if (jobBridgeSsoSecret && (jobBridgeSsoSecret.length < 32 || /\s/.test(jobBridgeSsoSecret)))
     throw new Error("JOB_BRIDGE_SSO_SECRET must be at least 32 characters with no spaces");
-  const embedCookies = source.RAKAZO_EMBED_COOKIES === "true";
+  const rawEmbedCookies = optional(source.RAKAZO_EMBED_COOKIES)?.toLowerCase();
+  if (rawEmbedCookies !== undefined && rawEmbedCookies !== "true" && rawEmbedCookies !== "false")
+    throw new Error("RAKAZO_EMBED_COOKIES must be true or false");
+  const embedCookies = rawEmbedCookies === "true";
   const authSecret = resolveAuthSecret(source);
   const webOrigin = webOriginFromEnv(source);
+  const authUrl = absoluteHttpOrigin(source.BETTER_AUTH_URL, webOrigin, "BETTER_AUTH_URL");
+  if (embedCookies && !authUrl.startsWith("https://"))
+    throw new Error("RAKAZO_EMBED_COOKIES=true requires an https:// BETTER_AUTH_URL");
   const sandboxProvider = resolveSandboxProvider(source);
   const cloudAgentProvider = resolveCloudAgentProvider(source);
   const deploymentModel = resolveDeploymentModel(source);
@@ -299,7 +305,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     realtimeDatabaseUrl: source.REALTIME_DATABASE_URL ?? required(source, "DATABASE_URL"),
     desktopStackToken: optional(source.RAKAZO_DESKTOP_STACK_TOKEN),
     authSecret,
-    authUrl: absoluteHttpOrigin(source.BETTER_AUTH_URL, webOrigin, "BETTER_AUTH_URL"),
+    authUrl,
     webOrigin,
     extraAuthOrigins: parseExtraAuthOrigins(source.RAKAZO_EXTRA_AUTH_ORIGINS),
     passkeyAppleAppIds: list(source.PASSKEY_APPLE_APP_IDS),

@@ -821,6 +821,7 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
     pushTokens,
     devices: deviceSessions,
     events,
+    sandbox,
     meetingCalendar,
     afterDeparture: (actor, departure) =>
       afterSpaceDeparture(

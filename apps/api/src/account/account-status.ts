@@ -1,9 +1,12 @@
+import type { AdapterContext, SandboxProvider } from "@rakazo/adapter-kit";
 import type { MeetingCalendarService, PushTokenStore } from "@rakazo/adapters";
+import { toComputerRef } from "@rakazo/adapters";
 import type { DirectoryAccountChange } from "@rakazo/auth";
 import type { PrismaClient, SpaceDeparture, ThreadEvents } from "@rakazo/db";
 import {
   cancelDeactivatedAccountRuns,
   leaveInvitedSpaces,
+  recordComputerRunEnd,
   recordSecurityEvent,
   runAsSystem,
 } from "@rakazo/db";
@@ -15,6 +18,7 @@ export interface AccountStatusDeps {
   pushTokens: Pick<PushTokenStore, "remove">;
   devices: DeviceStore;
   events: Pick<ThreadEvents, "notify">;
+  sandbox?: Pick<SandboxProvider, "stop" | "releaseScreen">;
   meetingCalendar?: Pick<MeetingCalendarService, "disconnectUser">;
   /** What follows leaving a Space (as after `afterSpaceDeparture`); never throws. */
   afterDeparture(
@@ -141,10 +145,73 @@ export async function endDeactivatedAccess(deps: AccountStatusDeps, userId: stri
         { deactivated: true },
       ),
     () => cancelDeactivatedAccountRuns(prisma, deps.events, userId),
+    () => stopDeactivatedUserComputers(deps, userId),
   ];
   const failures: unknown[] = [];
   for (const step of steps)
     await (async () => step())().catch((error: unknown) => failures.push(error));
   if (failures.length)
     throw new AggregateError(failures, "Could not finish ending a deactivated account's access");
+}
+
+/**
+ * Idempotently stops any running or booting personal computers owned by a deactivated user.
+ * If a sandbox stop fails, throws so directory reconciliation keeps the revocation pending
+ * and retries cleanly.
+ */
+async function stopDeactivatedUserComputers(deps: AccountStatusDeps, userId: string) {
+  if (!deps.sandbox) return;
+  const computers = await deps.prisma.computer.findMany({
+    where: {
+      userId,
+      providerRef: { not: null },
+      state: { notIn: ["stopped", "suspended"] },
+    },
+    select: {
+      id: true,
+      spaceId: true,
+      homeKey: true,
+      kind: true,
+      providerRef: true,
+      runningSince: true,
+    },
+  });
+  const failures: unknown[] = [];
+  for (const computer of computers) {
+    if (!computer.providerRef) continue;
+    const ref = toComputerRef({
+      homeKey: computer.homeKey,
+      kind: computer.kind,
+      providerRef: computer.providerRef,
+    });
+    const context: AdapterContext = {
+      operationId: `account.deactivate.stop-computer:${computer.id}`,
+      traceId: `account.deactivate:${userId}`,
+      spaceId: computer.spaceId,
+      userId,
+      signal: AbortSignal.timeout(60_000),
+    };
+    try {
+      await deps.sandbox.releaseScreen?.(ref, context).catch(() => undefined);
+      await deps.sandbox.stop(ref, context);
+      await deps.prisma.computer.updateMany({
+        where: { id: computer.id, providerRef: computer.providerRef },
+        data: {
+          state: "suspended",
+          runningSince: null,
+          controlHolder: "none",
+          controlLeaseId: null,
+          controlUserId: null,
+          controlLeaseExpiresAt: null,
+          controlBotId: null,
+        },
+      });
+      await recordComputerRunEnd(deps.prisma, computer, "stopped");
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length) {
+    throw new AggregateError(failures, "Could not stop deactivated account's personal computers");
+  }
 }
