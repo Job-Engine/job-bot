@@ -71,7 +71,7 @@ import {
   verifyModelServesAgents,
   withHostComputerScreen,
 } from "@rakazo/adapters";
-import { createAuth, emailCopyAvailable, isBlockedAuthPath } from "@rakazo/auth";
+import { createAuth, emailCopyAvailable } from "@rakazo/auth";
 import type { ModelCredential } from "@rakazo/contracts";
 import {
   isLocalhostOrLoopbackIp,
@@ -105,15 +105,10 @@ import { mountAccountExportRoute } from "./account/account-export.js";
 import { mountAccountImportRoute } from "./account/account-import.js";
 import { mountAuditExportRoute } from "./account/audit-export.js";
 import { mountAuthCapabilities } from "./auth/auth-capabilities.js";
-import {
-  authLibraryLogger,
-  emptyAuthBodyAsJson,
-  withAuthLibraryFailures,
-} from "./auth/auth-library-failures.js";
+import { authLibraryLogger } from "./auth/auth-library-failures.js";
 import { scimDirectory } from "./auth/directory-route.js";
-import { mountJobBridgeSsoRoute } from "./auth/jobbridge-sso-route.js";
+import { mountAuthRoutes } from "./auth/mount-auth-routes.js";
 import { requestSessions } from "./auth/request-session.js";
-import { createAuthResponseAudit } from "./auth/security-audit.js";
 import { accountLifecycleHooks } from "./auth/session-hooks.js";
 import { isTrustedOrigin, mobileAuthOrigins } from "./auth/trusted-origins.js";
 import { mountUserDeviceRoutes } from "./auth/user-devices.js";
@@ -142,7 +137,6 @@ import {
   createClientIpResolver,
   defaultTrustedProxies,
   requestClientIp,
-  withClientIp,
 } from "./http/client-ip.js";
 import { databaseProbe, healthRoutes } from "./http/health.js";
 import { startHourlySweep } from "./http/hourly-sweep.js";
@@ -812,7 +806,6 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
   mountScriptAssets(app);
   mountSharedPages(app, { prisma, artifacts }, requestClientIp);
   mountPageAppRoutes(app, { ...routerDeps, sessionActor }, requestClientIp);
-  const auditAuthResponse = createAuthResponseAudit();
   for (const [path, reason] of SYSTEM_CONTEXT_PATHS) {
     app.use(path, (_c, next) => runAsSystem(reason, next));
   }
@@ -830,28 +823,7 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
         departure,
       ),
   });
-  if (env.jobBridgeSsoSecret) {
-    mountJobBridgeSsoRoute(app, {
-      prisma,
-      auth,
-      authSecret: env.authSecret,
-      authUrl: env.authUrl,
-      ssoSecret: env.jobBridgeSsoSecret,
-      embedCookies: env.embedCookies,
-    });
-  }
-  app.on(["GET", "POST"], "/api/auth/*", async (c) => {
-    const path = new URL(c.req.url).pathname.replace("/api/auth", "");
-    if (isBlockedAuthPath(path)) {
-      return c.json({ error: "Not available in version 1" }, 404);
-    }
-    const ip = requestClientIp(c);
-    const response = await withAuthLibraryFailures(() =>
-      auth.handler(withClientIp(emptyAuthBodyAsJson(c.req.raw), ip)),
-    );
-    await auditAuthResponse(path, ip, response);
-    return response;
-  });
+  mountAuthRoutes(app, { prisma, auth, env });
   mountLocalComputerHost(app, {
     token: env.desktopStackToken,
     sandboxProvider: env.sandboxProvider,

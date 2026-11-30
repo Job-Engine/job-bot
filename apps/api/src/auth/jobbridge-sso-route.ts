@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { Auth } from "@rakazo/auth";
 import type { PrismaClient } from "@rakazo/db";
 import { bootstrapUserSpace } from "@rakazo/db";
-import { getLogger } from "@rakazo/logging";
+import { bestEffort, getLogger } from "@rakazo/logging";
 import type { Hono } from "hono";
 import { requestClientIp } from "../http/client-ip.js";
 
@@ -127,14 +127,15 @@ async function consumeJtiAtomically(
   }
 
   // Opportunistic cleanup of expired JTI rows; never blocks or fails sign-in.
-  void prisma.verification
-    .deleteMany({
+  void bestEffort(
+    "clean up expired Job Bridge SSO replay markers",
+    prisma.verification.deleteMany({
       where: {
         identifier: JTI_VERIFICATION_IDENTIFIER,
         expiresAt: { lt: new Date() },
       },
-    })
-    .catch(() => undefined);
+    }),
+  );
 
   return true;
 }
