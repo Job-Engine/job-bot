@@ -146,9 +146,7 @@ export function mountPublicApiRoutes(app: Hono, access: BotAccess) {
 
   app.get(
     "/api/v1/whoami",
-    withCaller(access, taskError, async (c, caller) =>
-      c.json({ userId: caller.userId, spaceId: caller.spaceId }),
-    ),
+    withCaller(access, taskError, async (c, caller) => c.json({ userId: caller.userId })),
   );
 
   app.get(

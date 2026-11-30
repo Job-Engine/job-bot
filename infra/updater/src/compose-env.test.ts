@@ -44,7 +44,10 @@ const KUBERNETES_SANDBOX =
 const LOCAL_VM = "Mac VM computers, which only the desktop app's native stack runs";
 const PROTECTED_BROWSER_HOST =
   "the protected sign-in launcher uses host paths and runs on the container engine host";
+const JOB_BRIDGE_EMBED = "Job Bridge embedding, set on the Railway service that hosts it";
 const NOT_PASSED: Record<string, string> = {
+  JOB_BRIDGE_SSO_SECRET: JOB_BRIDGE_EMBED,
+  RAKAZO_EMBED_COOKIES: JOB_BRIDGE_EMBED,
   VITEST: "set by the test runner",
   OWNER_EMAIL: "bootstrap-owner CLI input, passed on its own command line",
   OWNER_PASSWORD: "bootstrap-owner CLI input, passed on its own command line",

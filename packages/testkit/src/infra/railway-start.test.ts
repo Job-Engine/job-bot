@@ -65,7 +65,7 @@ exit 0
 // The script drops to the node user with gosu when started as root.
 describe.skipIf(process.getuid?.() === 0)("Railway start script", () => {
   it("migrates once with the owner login, then serves from a shell without it", () => {
-    const { lines } = start();
+    const { lines } = start({ OWNER_EMAIL: "owner@example.test" });
     const migrations = lines.filter((line) => line.includes(" db:deploy "));
     expect(migrations).toHaveLength(1);
     expect(migrations[0]).toContain("owner=yes");
@@ -75,6 +75,11 @@ describe.skipIf(process.getuid?.() === 0)("Railway start script", () => {
       expect(line).toContain("owner=no");
       expect(line).not.toContain("parent=yes");
     }
+  });
+
+  it("creates no owner when the directory provisions every account", () => {
+    const { lines } = start();
+    expect(lines.some((line) => line.includes("bootstrap-owner.js"))).toBe(false);
   });
 
   it("serves nothing when migrations fail", () => {

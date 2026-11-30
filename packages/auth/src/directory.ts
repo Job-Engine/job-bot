@@ -31,7 +31,8 @@ export const DEACTIVATED_AT_FIELD = {
  * creates a session.
  *
  * A directory user whose email already has an account takes that account over without
- * changing its name or email, so the directory can turn it off. Otherwise the directory
+ * changing its name or email, so the directory can turn it off, unless the directory already
+ * provisioned that account under a different external id. Otherwise the directory
  * creates the account. Turning a user off (or deleting it) deactivates the account and keeps
  * its content; a later create with the same external id finds it again.
  */
@@ -74,6 +75,19 @@ export async function createDirectory(
       // address first.
       if (!existing.emailVerified)
         throw new APIError("CONFLICT", { message: "An unverified account has this email" });
+      // An account the directory already provisioned under another external id is a different
+      // person whose address was reassigned. Linking would hand this user that workspace.
+      const externalId = resource.externalId ?? null;
+      const where = [{ field: "userId", value: existing.id }];
+      const bound = await Promise.all(
+        ["scimUser", "scimIdentityTombstone"].map((model) =>
+          database.findMany<{ externalId: string | null }>({ model, where }),
+        ),
+      );
+      if (bound.flat().some((identity) => identity.externalId !== externalId))
+        throw new APIError("CONFLICT", {
+          message: "This email's account belongs to another directory user",
+        });
       return { action: "link", userId: existing.id, profile: "preserve" };
     },
     reconcileUser: async ({ userId, active }, { database }) => {
