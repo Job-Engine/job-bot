@@ -4,7 +4,12 @@ import type { PrismaClient } from "@rakazo/db";
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import type { JobBridgeSsoRouteDeps } from "./jobbridge-sso-route.js";
-import { mountJobBridgeSsoRoute, verifyJobBridgeSsoToken } from "./jobbridge-sso-route.js";
+import {
+  JOB_BRIDGE_SESSION_TOKEN_PREFIX,
+  mountJobBridgeSsoRoute,
+  verifyJobBridgeSsoToken,
+} from "./jobbridge-sso-route.js";
+import { mountAuthRoutes } from "./mount-auth-routes.js";
 import { requestSessions } from "./request-session.js";
 
 const SECRET = "test-jobbridge-sso-secret-with-at-least-32-chars";
@@ -217,6 +222,7 @@ describe("POST /api/auth/jobbridge-session", () => {
     expect(createdSessions).toHaveLength(1);
 
     const session = createdSessions[0]!;
+    expect(session.token.startsWith(JOB_BRIDGE_SESSION_TOKEN_PREFIX)).toBe(true);
     const expectedSig = createHmac("sha256", AUTH_SECRET).update(session.token).digest("base64");
     expect(body.token).toBe(`${session.token}.${expectedSig}`);
 
@@ -279,7 +285,7 @@ describe("POST /api/auth/jobbridge-session", () => {
 });
 
 describe("requestSessions bearer expiry enforcement", () => {
-  it("disables session refresh for Authorization: Bearer requests so short TTLs are never extended", async () => {
+  it("disables refresh only for Job Bridge jb_* bearer sessions (case-insensitively) and keeps renewal for mobile/desktop bearer and cookie sessions", async () => {
     const getSession = vi.fn(async () => ({
       headers: new Headers(),
       response: null,
@@ -291,11 +297,21 @@ describe("requestSessions bearer expiry enforcement", () => {
 
     await readSession(
       new Request("https://job-bot.example.test/rpc/bots/list", {
-        headers: { authorization: "Bearer token.sig" },
+        headers: { authorization: "bearer jb_shortlived.sig" },
       }),
     );
     expect(getSession).toHaveBeenLastCalledWith(
       expect.objectContaining({ query: { disableRefresh: true } }),
+    );
+
+    // Non-bridge native mobile/desktop bearer tokens keep normal sliding renewal.
+    await readSession(
+      new Request("https://job-bot.example.test/rpc/bots/list", {
+        headers: { authorization: "Bearer regularNativeToken.sig" },
+      }),
+    );
+    expect(getSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: { disableRefresh: false } }),
     );
 
     await readSession(
@@ -306,5 +322,38 @@ describe("requestSessions bearer expiry enforcement", () => {
     expect(getSession).toHaveBeenLastCalledWith(
       expect.objectContaining({ query: { disableRefresh: false } }),
     );
+  });
+
+  it("forces disableRefresh=true on /api/auth/get-session for Job Bridge jb_* bearer tokens", async () => {
+    const seenUrls: string[] = [];
+    const app = new Hono();
+    mountAuthRoutes(app, {
+      prisma: {} as unknown as PrismaClient,
+      auth: {
+        handler: vi.fn(async (req: Request) => {
+          seenUrls.push(req.url);
+          return new Response(JSON.stringify({ session: null }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }),
+      } as unknown as Auth,
+      env: {
+        authSecret: AUTH_SECRET,
+        authUrl: "https://job-bot.example.test",
+        jobBridgeSsoSecret: undefined,
+        embedCookies: false,
+      },
+    });
+
+    await app.request("/api/auth/get-session", {
+      headers: { authorization: "BEARER jb_shortlived.sig" },
+    });
+    expect(new URL(seenUrls[0]!).searchParams.get("disableRefresh")).toBe("true");
+
+    await app.request("/api/auth/get-session", {
+      headers: { authorization: "Bearer regularMobileToken.sig" },
+    });
+    expect(new URL(seenUrls[1]!).searchParams.get("disableRefresh")).toBeNull();
   });
 });

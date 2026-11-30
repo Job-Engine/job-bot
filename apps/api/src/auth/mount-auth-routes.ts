@@ -6,6 +6,7 @@ import type { AppEnv } from "../env.js";
 import { requestClientIp, withClientIp } from "../http/client-ip.js";
 import { emptyAuthBodyAsJson, withAuthLibraryFailures } from "./auth-library-failures.js";
 import { mountJobBridgeSsoRoute } from "./jobbridge-sso-route.js";
+import { isJobBridgeBridgeBearer } from "./request-session.js";
 import { createAuthResponseAudit } from "./security-audit.js";
 
 export interface AuthRoutesDeps {
@@ -33,8 +34,14 @@ export function mountAuthRoutes(app: Hono, { prisma, auth, env }: AuthRoutesDeps
       return c.json({ error: "Not available in version 1" }, 404);
     }
     const ip = requestClientIp(c);
+    let rawRequest = c.req.raw;
+    if (path === "/get-session" && isJobBridgeBridgeBearer(rawRequest)) {
+      const url = new URL(rawRequest.url);
+      url.searchParams.set("disableRefresh", "true");
+      rawRequest = new Request(url, rawRequest);
+    }
     const response = await withAuthLibraryFailures(() =>
-      auth.handler(withClientIp(emptyAuthBodyAsJson(c.req.raw), ip)),
+      auth.handler(withClientIp(emptyAuthBodyAsJson(rawRequest), ip)),
     );
     await auditAuthResponse(path, ip, response);
     return response;

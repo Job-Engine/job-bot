@@ -4,6 +4,15 @@ import type { PrismaClient } from "@rakazo/db";
 import { IsolationError, requireMembership } from "@rakazo/db";
 import { enrichLogContext } from "@rakazo/logging";
 import type { MiddlewareHandler } from "hono";
+import { JOB_BRIDGE_SESSION_TOKEN_PREFIX } from "./jobbridge-sso-route.js";
+
+/** Returns true when the request carries a short-lived Job Bridge programmatic bearer session. */
+export function isJobBridgeBridgeBearer(request: Request): boolean {
+  const authHeader = request.headers.get("authorization") ?? "";
+  const match = /^bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) return false;
+  return match[1]!.startsWith(JOB_BRIDGE_SESSION_TOKEN_PREFIX);
+}
 
 /**
  * No membership is no actor, which the RPC layer answers as 401. A database
@@ -25,13 +34,14 @@ export function requestSessions({ auth, prisma }: { auth: Auth; prisma: PrismaCl
   // or it keeps the one from sign-in and is signed out when that one expires.
   const renewedSessionCookies = new WeakMap<Request, string[]>();
   const readSession = async (request: Request, disableRefresh = false) => {
-    // Programmatic bearer sessions (including Job Bridge's short-lived RPC bridge) keep their
-    // absolute server-issued expiry instead of auto-extending to the 7-day cookie TTL.
-    const isBearer = (request.headers.get("authorization") ?? "").startsWith("Bearer ");
+    // Job Bridge programmatic bearer sessions (`jb_*`) keep their absolute 30-minute expiry
+    // instead of auto-extending to the 7-day cookie TTL, while mobile/desktop bearer clients
+    // retain normal sliding renewal.
+    const isBridgeBearer = isJobBridgeBridgeBearer(request);
     const { headers, response } = await auth.api.getSession({
       headers: request.headers,
       returnHeaders: true,
-      query: { disableRefresh: disableRefresh || isBearer },
+      query: { disableRefresh: disableRefresh || isBridgeBearer },
     });
     // A native client signs in with a bearer token and keeps no cookie.
     const incomingCookieNames = new Set(

@@ -11,6 +11,7 @@ const AUDIENCE = "job-bot-sso";
 const MAX_TOKEN_LIFETIME_SECONDS = 180;
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 const BRIDGE_SESSION_MAX_AGE_SECONDS = 30 * 60;
+export const JOB_BRIDGE_SESSION_TOKEN_PREFIX = "jb_";
 const JTI_VERIFICATION_IDENTIFIER = `jobbridge-sso-jti:${ISSUER}`;
 const JTI_RETENTION_SKEW_MS = 60_000;
 
@@ -199,7 +200,8 @@ async function exchangeJobBridgeSsoToken(
     return { ok: false, status: 403, message: "Account is deactivated" };
   }
 
-  const rawToken = randomBytes(32).toString("base64url");
+  const isBridgeSession = sessionMaxAgeSeconds === BRIDGE_SESSION_MAX_AGE_SECONDS;
+  const rawToken = `${isBridgeSession ? JOB_BRIDGE_SESSION_TOKEN_PREFIX : ""}${randomBytes(32).toString("base64url")}`;
   const expiresAt = new Date(Date.now() + sessionMaxAgeSeconds * 1000);
 
   // Ensure the user's personal Space exists before the locked session transaction.
