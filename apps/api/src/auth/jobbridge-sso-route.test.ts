@@ -324,20 +324,18 @@ describe("requestSessions bearer expiry enforcement", () => {
     );
   });
 
-  it("forces disableRefresh=true on /api/auth/get-session for Job Bridge jb_* bearer tokens", async () => {
-    const seenUrls: string[] = [];
+  it("blocks Job Bridge jb_* bearer tokens on all /api/auth/* routes while allowing non-bridge bearers", async () => {
+    const handler = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ session: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
     const app = new Hono();
     mountAuthRoutes(app, {
       prisma: {} as unknown as PrismaClient,
-      auth: {
-        handler: vi.fn(async (req: Request) => {
-          seenUrls.push(req.url);
-          return new Response(JSON.stringify({ session: null }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }),
-      } as unknown as Auth,
+      auth: { handler } as unknown as Auth,
       env: {
         authSecret: AUTH_SECRET,
         authUrl: "https://job-bot.example.test",
@@ -346,14 +344,21 @@ describe("requestSessions bearer expiry enforcement", () => {
       },
     });
 
-    await app.request("/api/auth/get-session", {
+    const getSessionRes = await app.request("/api/auth/get-session", {
       headers: { authorization: "BEARER jb_shortlived.sig" },
     });
-    expect(new URL(seenUrls[0]!).searchParams.get("disableRefresh")).toBe("true");
+    expect(getSessionRes.status).toBe(403);
 
-    await app.request("/api/auth/get-session", {
+    const listSessionsRes = await app.request("/api/auth/list-sessions", {
+      headers: { authorization: "bearer jb_shortlived.sig" },
+    });
+    expect(listSessionsRes.status).toBe(403);
+    expect(handler).not.toHaveBeenCalled();
+
+    const mobileRes = await app.request("/api/auth/get-session", {
       headers: { authorization: "Bearer regularMobileToken.sig" },
     });
-    expect(new URL(seenUrls[1]!).searchParams.get("disableRefresh")).toBeNull();
+    expect(mobileRes.status).toBe(200);
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 });

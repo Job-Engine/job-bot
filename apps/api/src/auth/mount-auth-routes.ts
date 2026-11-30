@@ -33,15 +33,15 @@ export function mountAuthRoutes(app: Hono, { prisma, auth, env }: AuthRoutesDeps
     if (isBlockedAuthPath(path)) {
       return c.json({ error: "Not available in version 1" }, 404);
     }
-    const ip = requestClientIp(c);
-    let rawRequest = c.req.raw;
-    if (path === "/get-session" && isJobBridgeBridgeBearer(rawRequest)) {
-      const url = new URL(rawRequest.url);
-      url.searchParams.set("disableRefresh", "true");
-      rawRequest = new Request(url, rawRequest);
+    // Job Bridge programmatic `jb_*` bearer tokens are scoped strictly to `/rpc/*`;
+    // blocking `/api/auth/*` prevents Better Auth session middleware (e.g. /get-session,
+    // /list-sessions) from sliding-renewing their 30-minute absolute TTL to 7 days.
+    if (isJobBridgeBridgeBearer(c.req.raw)) {
+      return c.json({ error: "Bridge session tokens cannot access auth endpoints" }, 403);
     }
+    const ip = requestClientIp(c);
     const response = await withAuthLibraryFailures(() =>
-      auth.handler(withClientIp(emptyAuthBodyAsJson(rawRequest), ip)),
+      auth.handler(withClientIp(emptyAuthBodyAsJson(c.req.raw), ip)),
     );
     await auditAuthResponse(path, ip, response);
     return response;
