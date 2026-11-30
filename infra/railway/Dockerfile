@@ -2,12 +2,14 @@ FROM node:24.22.3-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283
 COPY --chmod=755 infra/sandboxes/computer/apt-security.sh /tmp/apt-security.sh
 RUN /tmp/apt-security.sh \
   && apt-get update && apt-get upgrade -y --no-install-recommends \
-  && apt-get install -y --no-install-recommends gosu tini fontconfig fonts-dejavu-core \
+  && apt-get install -y --no-install-recommends ca-certificates gosu tini fontconfig fonts-dejavu-core \
   && rm -rf /var/lib/apt/lists/*
+COPY --from=1password/op:2.41.0@sha256:c218de9c39ac1a65ca1e98b634aa132bee1ff94d762d01d5cdfeebbc3413c697 /usr/local/bin/op /usr/local/bin/op
 RUN corepack enable
 RUN npm install --global --ignore-scripts npm@11.21.2 && npm cache clean --force
 WORKDIR /app
 COPY --chmod=755 . .
+COPY --chmod=755 infra/railway/with-secrets.sh /app/with-secrets.sh
 RUN pnpm install --frozen-lockfile
 RUN pnpm --filter @rakazo/db generate
 RUN pnpm --filter @rakazo/api --filter @rakazo/worker build
