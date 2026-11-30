@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { DirectoryAccountChange } from "@rakazo/auth";
 import { CLIENT_IP_HEADER, createDirectory } from "@rakazo/auth";
 import type { PrismaClient } from "@rakazo/db";
+import { runAsSystem } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
 import type { Hono } from "hono";
 import type { AccountStatusDeps } from "../account/account-status.js";
@@ -35,6 +36,19 @@ export async function scimDirectory(
             directory.handler(withClientIp(c.req.raw, requestClientIp(c))),
           ),
         );
+        // Turning off an account that already is off changes nothing in the directory, so the
+        // request reports nothing. It is the retry of an update whose cleanup failed: settle the
+        // account it names again, which does nothing unless that account is off.
+        const scimUserId = /\/scim\/v2\/Users\/([^/]+)$/.exec(c.req.path)?.[1];
+        if (!changes.length && response.ok && scimUserId && c.req.method !== "GET") {
+          const source = await runAsSystem("find a directory user's account", () =>
+            settle.prisma.scimUser.findUnique({
+              where: { id: decodeURIComponent(scimUserId) },
+              select: { userId: true },
+            }),
+          );
+          if (source) changes.push({ userId: source.userId, active: false, changed: false });
+        }
         // A retried write reports an account again; the last report per account stands.
         const latest = new Map(changes.map((change) => [change.userId, change]));
         let unfinished = false;

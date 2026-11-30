@@ -163,7 +163,9 @@ async function sleepDeactivatedUserComputers(deps: AccountStatusDeps, userId: st
   const { jobs } = deps;
   if (!jobs) return;
   const computers = await deps.prisma.computer.findMany({
-    where: { userId, providerRef: { not: null }, state: "running" },
+    // Someone driving a screen, such as a teammate on a shared Team Computer, keeps it; the
+    // idle sleeper stops it at its usual time.
+    where: { userId, providerRef: { not: null }, state: "running", controlHolder: "none" },
     select: { id: true },
   });
   for (const computer of computers) scheduleComputerSleep(jobs, computer.id, new Date());

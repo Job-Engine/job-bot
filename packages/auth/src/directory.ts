@@ -79,12 +79,12 @@ export async function createDirectory(
       // person whose address was reassigned. Linking would hand this user that workspace.
       const externalId = resource.externalId ?? null;
       const where = [{ field: "userId", value: existing.id }];
-      const bound = await Promise.all(
-        ["scimUser", "scimIdentityTombstone"].map((model) =>
-          database.findMany<{ externalId: string | null }>({ model, where }),
-        ),
-      );
-      if (bound.flat().some((identity) => identity.externalId !== externalId))
+      // Live identities first: a delete moves one to a tombstone, so a delete that commits
+      // between the two reads is still seen by the second.
+      const bound: { externalId: string | null }[] = [];
+      for (const model of ["scimUser", "scimIdentityTombstone"])
+        bound.push(...(await database.findMany<{ externalId: string | null }>({ model, where })));
+      if (bound.some((identity) => identity.externalId !== externalId))
         throw new APIError("CONFLICT", {
           message: "This email's account belongs to another directory user",
         });
