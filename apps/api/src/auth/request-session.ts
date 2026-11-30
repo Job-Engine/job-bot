@@ -25,10 +25,13 @@ export function requestSessions({ auth, prisma }: { auth: Auth; prisma: PrismaCl
   // or it keeps the one from sign-in and is signed out when that one expires.
   const renewedSessionCookies = new WeakMap<Request, string[]>();
   const readSession = async (request: Request, disableRefresh = false) => {
+    // Programmatic bearer sessions (including Job Bridge's short-lived RPC bridge) keep their
+    // absolute server-issued expiry instead of auto-extending to the 7-day cookie TTL.
+    const isBearer = (request.headers.get("authorization") ?? "").startsWith("Bearer ");
     const { headers, response } = await auth.api.getSession({
       headers: request.headers,
       returnHeaders: true,
-      query: { disableRefresh },
+      query: { disableRefresh: disableRefresh || isBearer },
     });
     // A native client signs in with a bearer token and keeps no cookie.
     const incomingCookieNames = new Set(

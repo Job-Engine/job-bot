@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import type { JobBridgeSsoRouteDeps } from "./jobbridge-sso-route.js";
 import { mountJobBridgeSsoRoute, verifyJobBridgeSsoToken } from "./jobbridge-sso-route.js";
+import { requestSessions } from "./request-session.js";
 
 const SECRET = "test-jobbridge-sso-secret-with-at-least-32-chars";
 const AUTH_SECRET = "test-better-auth-secret-with-at-least-32-chars";
@@ -36,6 +37,7 @@ function makeRouteFixture(options?: {
   scimCount?: number;
   deactivated?: boolean;
   existingSpaceId?: string | null;
+  otherSpaceMemberCount?: number;
 }) {
   const seenJtis = new Set<string>();
   const createdSessions: Array<{ token: string; userId: string; expiresAt: Date }> = [];
@@ -43,6 +45,7 @@ function makeRouteFixture(options?: {
   const scimCount = options?.scimCount ?? 1;
   const deactivatedAt = options?.deactivated ? new Date() : null;
   const existingSpaceId = options?.existingSpaceId ?? "space-personal-1";
+  const otherSpaceMemberCount = options?.otherSpaceMemberCount ?? 0;
 
   const prisma = {
     verification: {
@@ -77,6 +80,7 @@ function makeRouteFixture(options?: {
     },
     spaceMember: {
       findFirst: vi.fn(async () => (existingSpaceId ? { spaceId: existingSpaceId } : null)),
+      count: vi.fn(async () => otherSpaceMemberCount),
     },
     $transaction: vi.fn(async (cb: (tx: unknown) => Promise<boolean>) => {
       const tx = {
@@ -261,5 +265,46 @@ describe("POST /api/auth/jobbridge-session", () => {
       headers: { authorization: `Bearer ${makeValidToken({ jti: "jti-deact-01" })}` },
     });
     expect(resDeactivated.status).toBe(403);
+  });
+
+  it("blocks SSO exchange if the user's personal Space has another member", async () => {
+    const shared = makeRouteFixture({ otherSpaceMemberCount: 1 });
+    const res = await shared.app.request("/api/auth/jobbridge-session", {
+      method: "POST",
+      headers: { authorization: `Bearer ${makeValidToken({ jti: "jti-shared-01" })}` },
+    });
+    expect(res.status).toBe(403);
+    expect(shared.createdSessions).toHaveLength(0);
+  });
+});
+
+describe("requestSessions bearer expiry enforcement", () => {
+  it("disables session refresh for Authorization: Bearer requests so short TTLs are never extended", async () => {
+    const getSession = vi.fn(async () => ({
+      headers: new Headers(),
+      response: null,
+    }));
+    const { readSession } = requestSessions({
+      auth: { api: { getSession } } as unknown as Auth,
+      prisma: {} as unknown as PrismaClient,
+    });
+
+    await readSession(
+      new Request("https://job-bot.example.test/rpc/bots/list", {
+        headers: { authorization: "Bearer token.sig" },
+      }),
+    );
+    expect(getSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: { disableRefresh: true } }),
+    );
+
+    await readSession(
+      new Request("https://job-bot.example.test/rpc/bots/list", {
+        headers: { cookie: "better-auth.session_token=abc" },
+      }),
+    );
+    expect(getSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: { disableRefresh: false } }),
+    );
   });
 });

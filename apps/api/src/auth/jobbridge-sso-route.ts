@@ -227,6 +227,23 @@ async function exchangeJobBridgeSsoToken(
     ? existingPersonalSpace.spaceId
     : (await bootstrapUserSpace(deps.prisma, precheckUser)).spaceId;
 
+  // Verify the resolved personal Space has no other members (guards against legacy shared orgs).
+  const otherMemberCount = await deps.prisma.spaceMember.count({
+    where: { spaceId, userId: { not: precheckUser.id } },
+  });
+  if (otherMemberCount > 0) {
+    getLogger().warn("jobbridge.sso.shared_personal_space_blocked", {
+      "user.id": precheckUser.id,
+      "space.id": spaceId,
+      "space.other_members": otherMemberCount,
+    });
+    return {
+      ok: false,
+      status: 403,
+      message: "Personal workspace must be single-member only",
+    };
+  }
+
   // Lock the user row and re-verify both SCIM active status and `deactivatedAt` in the
   // exact same transaction as session insertion, preventing a concurrent deactivation race.
   const sessionCreated = await deps.prisma.$transaction(async (tx) => {
