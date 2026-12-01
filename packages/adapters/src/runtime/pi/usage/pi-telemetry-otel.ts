@@ -72,19 +72,18 @@ function withGenAiConventions(base: Attributes, spanName?: string): Attributes {
     set("gen_ai.system", base["pi.ai.provider"]);
   }
   if (typeof base["pi.ai.model"] === "string") {
+    // Pi reports the model that was asked for, not the one that answered: no gen_ai.response.model.
     set("gen_ai.request.model", base["pi.ai.model"]);
-    set("gen_ai.response.model", base["pi.ai.model"]);
   }
   set("gen_ai.usage.input_tokens", base["pi.ai.usage.input_tokens"]);
   set("gen_ai.usage.output_tokens", base["pi.ai.usage.output_tokens"]);
   set("gen_ai.usage.cache_read.input_tokens", base["pi.ai.usage.cache_read_tokens"]);
-  set("gen_ai.usage.cache_creation.input_tokens", base["pi.ai.usage.cache_write_tokens"]);
+  set("gen_ai.usage.cache_write.input_tokens", base["pi.ai.usage.cache_write_tokens"]);
   if (typeof base["pi.ai.response.stop_reason"] === "string") {
     set("gen_ai.response.finish_reasons", [base["pi.ai.response.stop_reason"]]);
   }
   if (typeof base["rakazo.bot.id"] === "string") set("gen_ai.agent.id", base["rakazo.bot.id"]);
-  if (typeof base["rakazo.run.id"] === "string")
-    set("gen_ai.conversation.id", base["rakazo.run.id"]);
+  // A run is not a conversation, and the thread id is not on the span: no gen_ai.conversation.id.
   return out;
 }
 

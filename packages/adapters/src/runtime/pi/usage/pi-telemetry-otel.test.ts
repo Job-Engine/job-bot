@@ -61,6 +61,7 @@ it("exports OTLP/HTTP with standard endpoint, headers and service name on shutdo
           "pi.ai.usage.input_tokens": 120,
           "pi.ai.usage.output_tokens": 45,
           "pi.ai.usage.cache_read_tokens": 30,
+          "pi.ai.usage.cache_write_tokens": 25,
           "pi.ai.response.stop_reason": "stop",
         });
       },
@@ -99,6 +100,21 @@ it("exports OTLP/HTTP with standard endpoint, headers and service name on shutdo
       key: "gen_ai.usage.output_tokens",
       value: { intValue: 45 },
     });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.usage.cache_read.input_tokens",
+      value: { intValue: 30 },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.usage.cache_write.input_tokens",
+      value: { intValue: 25 },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.response.finish_reasons",
+      value: { arrayValue: { values: [{ stringValue: "stop" }] } },
+    });
+    const spanKeys = spanAttrs.map((attr: { key: string }) => attr.key);
+    expect(spanKeys).not.toContain("gen_ai.conversation.id");
+    expect(spanKeys).not.toContain("gen_ai.response.model");
     expect(spanAttrs).toContainEqual({
       key: "gen_ai.agent.id",
       value: { stringValue: "bot-1" },
