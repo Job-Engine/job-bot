@@ -52,6 +52,42 @@ function attributes(values: SpanAttributes = {}, captureContent: boolean): Attri
   ) as Attributes;
 }
 
+/** Mirrors allowlisted Pi/Rakazo fields onto standard OTel GenAI semantic conventions. */
+function withGenAiConventions(base: Attributes, spanName?: string): Attributes {
+  const out: Attributes = { ...base };
+  const set = (key: string, value: Attributes[string]) => {
+    if (value !== undefined) out[key] = value;
+  };
+  if (typeof base["pi.ai.operation"] === "string") {
+    const op = base["pi.ai.operation"];
+    set("gen_ai.operation.name", op === "stream" ? "chat" : op);
+  } else if (typeof base["pi.agent.tool.name"] === "string") {
+    set("gen_ai.operation.name", "execute_tool");
+    set("gen_ai.tool.name", base["pi.agent.tool.name"]);
+  } else if (spanName === "rakazo.agent.run") {
+    set("gen_ai.operation.name", "invoke_agent");
+  }
+  if (typeof base["pi.ai.provider"] === "string") {
+    set("gen_ai.provider.name", base["pi.ai.provider"]);
+    set("gen_ai.system", base["pi.ai.provider"]);
+  }
+  if (typeof base["pi.ai.model"] === "string") {
+    set("gen_ai.request.model", base["pi.ai.model"]);
+    set("gen_ai.response.model", base["pi.ai.model"]);
+  }
+  set("gen_ai.usage.input_tokens", base["pi.ai.usage.input_tokens"]);
+  set("gen_ai.usage.output_tokens", base["pi.ai.usage.output_tokens"]);
+  set("gen_ai.usage.cache_read.input_tokens", base["pi.ai.usage.cache_read_tokens"]);
+  set("gen_ai.usage.cache_creation.input_tokens", base["pi.ai.usage.cache_write_tokens"]);
+  if (typeof base["pi.ai.response.stop_reason"] === "string") {
+    set("gen_ai.response.finish_reasons", [base["pi.ai.response.stop_reason"]]);
+  }
+  if (typeof base["rakazo.bot.id"] === "string") set("gen_ai.agent.id", base["rakazo.bot.id"]);
+  if (typeof base["rakazo.run.id"] === "string")
+    set("gen_ai.conversation.id", base["rakazo.run.id"]);
+  return out;
+}
+
 /** The OTel span behind each Pi context this bridge hands out, so a Pi span link can name it. */
 const spanContexts = new WeakMap<TelemetryContext, SpanContext>();
 
@@ -82,7 +118,10 @@ export function otelPiContext(
       const span: Span = tracer.startSpan(
         options.name,
         {
-          attributes: attributes({ ...options.attributes, ...correlation }, captureContent),
+          attributes: withGenAiConventions(
+            attributes({ ...options.attributes, ...correlation }, captureContent),
+            options.name,
+          ),
           links: links(options.links, captureContent),
         },
         parentContext,
@@ -102,7 +141,7 @@ export function otelPiContext(
           span.addEvent(name, attributes(values, captureContent));
         },
         setAttributes: (values) => {
-          span.setAttributes(attributes(values, captureContent));
+          span.setAttributes(withGenAiConventions(attributes(values, captureContent)));
         },
         setStatus: (status) => {
           span.setStatus({
@@ -168,9 +207,12 @@ export async function createPiTelemetryExporter() {
     loadOtlpTraceExporter(),
     import("@opentelemetry/resources"),
   ]);
+  const serviceNamespace =
+    process.env.OTEL_SERVICE_NAMESPACE?.trim() || process.env.RAILWAY_PROJECT_NAME?.trim();
   const provider = new TracerProvider({
     resource: resourceFromAttributes({
       "service.name": process.env.OTEL_SERVICE_NAME?.trim() || "rakazo-worker",
+      ...(serviceNamespace ? { "service.namespace": serviceNamespace } : {}),
     }),
     // The exporter honors standard OTLP endpoint and header env vars, including /v1/traces.
     spanProcessors: [

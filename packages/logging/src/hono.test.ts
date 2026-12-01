@@ -74,7 +74,7 @@ describe("hono request logging", () => {
     expect(JSON.stringify(sink.events[0])).not.toContain("secret=1");
   });
 
-  it("uses info, warn, and error by status class", async () => {
+  it("uses info, warn, and error by status class and only sets error.report on errors", async () => {
     const sink = createTestSink();
     const logger = createLogger({ service: "rakazo-api", sinks: [sink] });
     const app = appWith(logger);
@@ -82,6 +82,9 @@ describe("hono request logging", () => {
     await app.request("/bad");
     await app.request("/crash");
     expect(sink.events.map((event) => event.level)).toEqual(["info", "warn", "error"]);
+    expect(sink.events[0]).not.toHaveProperty("error.report");
+    expect(sink.events[1]).not.toHaveProperty("error.report");
+    expect(sink.events[2]).toMatchObject({ "error.report": true });
   });
 
   it("warns for a 5xx the disconnected client never received", async () => {
