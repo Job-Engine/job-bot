@@ -41,14 +41,30 @@ it("exports OTLP/HTTP with standard endpoint, headers and service name on shutdo
   );
   vi.stubEnv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20fake-fixture-token");
   vi.stubEnv("OTEL_SERVICE_NAME", "fixture-worker");
+  vi.stubEnv("OTEL_SERVICE_NAMESPACE", "fixture-app");
   const exporter = await createPiTelemetryExporter();
   try {
     await exporter.context.startSpan(
       {
         name: "pi.ai.request",
-        attributes: { "pi.ai.model": "fixture", "pi.ai.prompt": "private" },
+        attributes: {
+          "pi.ai.operation": "stream",
+          "pi.ai.provider": "anthropic",
+          "pi.ai.model": "fixture",
+          "pi.ai.prompt": "private",
+          "rakazo.bot.id": "bot-1",
+          "rakazo.run.id": "run-1",
+        },
       },
-      async () => {},
+      async (span) => {
+        span.setAttributes({
+          "pi.ai.usage.input_tokens": 120,
+          "pi.ai.usage.output_tokens": 45,
+          "pi.ai.usage.cache_read_tokens": 30,
+          "pi.ai.usage.cache_write_tokens": 25,
+          "pi.ai.response.stop_reason": "stop",
+        });
+      },
     );
     await exporter.shutdown();
     expect(received).toHaveLength(1);
@@ -58,6 +74,50 @@ it("exports OTLP/HTTP with standard endpoint, headers and service name on shutdo
     expect(payload.resourceSpans[0].resource.attributes).toContainEqual({
       key: "service.name",
       value: { stringValue: "fixture-worker" },
+    });
+    expect(payload.resourceSpans[0].resource.attributes).toContainEqual({
+      key: "service.namespace",
+      value: { stringValue: "fixture-app" },
+    });
+    const spanAttrs = payload.resourceSpans[0].scopeSpans[0].spans[0].attributes;
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.operation.name",
+      value: { stringValue: "chat" },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.provider.name",
+      value: { stringValue: "anthropic" },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.request.model",
+      value: { stringValue: "fixture" },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.usage.input_tokens",
+      value: { intValue: 120 },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.usage.output_tokens",
+      value: { intValue: 45 },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.usage.cache_read.input_tokens",
+      value: { intValue: 30 },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.usage.cache_write.input_tokens",
+      value: { intValue: 25 },
+    });
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.response.finish_reasons",
+      value: { arrayValue: { values: [{ stringValue: "stop" }] } },
+    });
+    const spanKeys = spanAttrs.map((attr: { key: string }) => attr.key);
+    expect(spanKeys).not.toContain("gen_ai.conversation.id");
+    expect(spanKeys).not.toContain("gen_ai.response.model");
+    expect(spanAttrs).toContainEqual({
+      key: "gen_ai.agent.id",
+      value: { stringValue: "bot-1" },
     });
     expect(received[0]?.body).toContain("pi.ai.request");
     expect(received[0]?.body).not.toMatch(/private|fake-fixture-token/);

@@ -36,8 +36,9 @@ export function requestLogging(logger?: Logger): MiddlewareHandler {
               ? "warn"
               : "info";
         log[level]("http.request.completed", {
-          // Completion records stay searchable without creating a second collector issue.
-          "error.report": !failure && !context["error.reported"],
+          // Only attach error.report on error-level completions so log shippers and
+          // Coralogix do not promote 2xx/3xx/4xx records into Error severity.
+          ...(level === "error" ? { "error.report": !failure && !context["error.reported"] } : {}),
           "http.method": c.req.method,
           "http.route": matchedRoute(c.req.path, c.req.routePath),
           "http.status": status,
