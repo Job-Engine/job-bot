@@ -6,6 +6,7 @@ import { computerLabel } from "@rakazo/i18n/computer-usage";
 import { BotAvatar, Button } from "@rakazo/ui-web";
 import { X } from "lucide-react";
 import type { ReactNode } from "react";
+import { useCallback, useRef } from "react";
 import { SaveScreenshotButton } from "../../../components/computers/SaveScreenshotButton";
 import { TeachCaptureOverlay } from "../../../components/teach/TeachCaptureOverlay";
 import { TeachComputerOverlayControl } from "../../../components/teach/TeachComputerOverlay";
@@ -75,6 +76,22 @@ export function ComputerOverlay({
   onRefreshTeaching,
   onClose,
 }: ComputerOverlayProps) {
+  const liveFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const bindScreenFrame = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      liveFrameRef.current = frame;
+      screenFrameRef(frame);
+    },
+    [screenFrameRef],
+  );
+  const directVncTeach = (() => {
+    if (!embeddedScreenUrl) return false;
+    try {
+      return new URL(embeddedScreenUrl, window.location.href).pathname.startsWith("/novnc/");
+    } catch {
+      return false;
+    }
+  })();
   // The picture is taken on the server from the running computer, so it does not wait for the frame
   // to connect; a user's own machine has no screen here to take.
   const canSaveScreenshot = !runsOnUserMachine(computer) && computer?.state === "running";
@@ -202,13 +219,16 @@ export function ComputerOverlay({
                   title={frame.held ? undefined : t`Bot screen`}
                   aria-hidden={frame.held || undefined}
                   tabIndex={frame.held ? -1 : undefined}
-                  ref={frame.held ? undefined : screenFrameRef}
+                  ref={frame.held ? undefined : bindScreenFrame}
                   src={frame.url}
                   sandbox={screenIframeSandbox(frame.url)}
                   className={`h-full w-full border-0 bg-black${frame.held ? " absolute inset-0" : ""}`}
                   allow="clipboard-read; clipboard-write; fullscreen"
                   style={{
-                    pointerEvents: frame.held || recordingSkill || !hasControl ? "none" : "auto",
+                    pointerEvents:
+                      frame.held || !hasControl || (recordingSkill && !directVncTeach)
+                        ? "none"
+                        : "auto",
                   }}
                 />
               ))}
@@ -219,6 +239,8 @@ export function ComputerOverlay({
                   enabled={Boolean(recordingSkill)}
                   screenWidth={computer?.screenWidth}
                   screenHeight={computer?.screenHeight}
+                  directVnc={directVncTeach}
+                  screenFrameRef={liveFrameRef}
                 />
               ) : null}
             </>

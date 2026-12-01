@@ -1,5 +1,6 @@
-import type { TaughtSkill } from "@rakazo/contracts";
+import type { TaughtSkill, TeachRecordingEvent } from "@rakazo/contracts";
 import { DEFAULT_COMPUTER_SCREEN, mapTeachPointer, teachCaptureKey } from "@rakazo/core";
+import type { RefObject } from "react";
 import { useEffect, useRef } from "react";
 import { rpc } from "../../lib/query/rpc";
 import { enqueueTeachComputerInput } from "./teach-computer-input-chain";
@@ -7,25 +8,180 @@ import { enqueueTeachComputerInput } from "./teach-computer-input-chain";
 // An Escape inside one of these belongs to that popup, not to the demo.
 const POPUP_SELECTOR = "[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox']";
 
+type DirectVncTeachMessage =
+  | {
+      kind: "pointer";
+      type: "down" | "up" | "move";
+      button: "left" | "right";
+      x: number;
+      y: number;
+    }
+  | {
+      kind: "scroll";
+      direction: "up" | "down" | "left" | "right";
+      amount: number;
+      x: number;
+      y: number;
+    }
+  | { kind: "key"; key: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean };
+
+function parseDirectVncTeachMessage(raw: unknown): DirectVncTeachMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const msg = (raw as { rakazoTeachInput?: unknown }).rakazoTeachInput;
+  if (!msg || typeof msg !== "object") return null;
+  const item = msg as Record<string, unknown>;
+  if (item.kind === "pointer") {
+    if (
+      (item.type === "down" || item.type === "up" || item.type === "move") &&
+      (item.button === "left" || item.button === "right") &&
+      typeof item.x === "number" &&
+      Number.isFinite(item.x) &&
+      typeof item.y === "number" &&
+      Number.isFinite(item.y)
+    ) {
+      return { kind: "pointer", type: item.type, button: item.button, x: item.x, y: item.y };
+    }
+    return null;
+  }
+  if (item.kind === "scroll") {
+    if (
+      (item.direction === "up" ||
+        item.direction === "down" ||
+        item.direction === "left" ||
+        item.direction === "right") &&
+      typeof item.amount === "number" &&
+      Number.isFinite(item.amount) &&
+      typeof item.x === "number" &&
+      Number.isFinite(item.x) &&
+      typeof item.y === "number" &&
+      Number.isFinite(item.y)
+    ) {
+      return {
+        kind: "scroll",
+        direction: item.direction,
+        amount: item.amount,
+        x: item.x,
+        y: item.y,
+      };
+    }
+    return null;
+  }
+  if (item.kind === "key" && typeof item.key === "string" && item.key.length > 0) {
+    return {
+      kind: "key",
+      key: item.key,
+      metaKey: Boolean(item.metaKey),
+      ctrlKey: Boolean(item.ctrlKey),
+      altKey: Boolean(item.altKey),
+    };
+  }
+  return null;
+}
+
+function toRecordingEvent(input: DirectVncTeachMessage): TeachRecordingEvent | null {
+  const at = new Date().toISOString();
+  if (input.kind === "pointer") {
+    return {
+      at,
+      kind: "pointer",
+      type: input.type,
+      button: input.button,
+      x: Math.round(input.x),
+      y: Math.round(input.y),
+    };
+  }
+  if (input.kind === "scroll") {
+    return {
+      at,
+      kind: "scroll",
+      type: input.direction,
+      text: String(Math.min(20, Math.max(1, Math.round(input.amount)))),
+      x: Math.round(input.x),
+      y: Math.round(input.y),
+    };
+  }
+  const key = teachCaptureKey(input.key, {
+    metaKey: input.metaKey,
+    ctrlKey: input.ctrlKey,
+    altKey: input.altKey,
+  });
+  if (!key) return null;
+  return { at, kind: "key", key };
+}
+
 export function TeachCaptureOverlay({
   botId,
   skill,
   enabled,
   screenWidth,
   screenHeight,
+  directVnc = false,
+  screenFrameRef,
 }: {
   botId: string;
   skill: TaughtSkill | null;
   enabled: boolean;
   screenWidth?: number;
   screenHeight?: number;
+  /**
+   * When true, the proxied noVNC iframe stays directly interactive (live WebSocket speed)
+   * and mirrors user inputs via postMessage for non-blocking background recording.
+   */
+  directVnc?: boolean;
+  screenFrameRef?: RefObject<HTMLIFrameElement | null>;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const width = screenWidth ?? DEFAULT_COMPUTER_SCREEN.width;
   const height = screenHeight ?? DEFAULT_COMPUTER_SCREEN.height;
 
+  // Direct-VNC passive recording mode: live inputs flow over the VNC WebSocket with zero RPC lag,
+  // while mirrored events are recorded asynchronously via skills.appendEvent.
   useEffect(() => {
-    if (!enabled || !skill || skill.status !== "recording") return;
+    if (!directVnc || !enabled || !skill || skill.status !== "recording") return;
+    const skillId = skill.id;
+    const postToggle = (active: boolean) => {
+      try {
+        screenFrameRef?.current?.contentWindow?.postMessage({ rakazoTeachCapture: active }, "*");
+      } catch {
+        // Ignore cross-frame timing errors before load completes.
+      }
+    };
+    postToggle(true);
+    const frame = screenFrameRef?.current;
+    const onFrameLoad = () => postToggle(true);
+    frame?.addEventListener("load", onFrameLoad);
+
+    const onMessage = (event: MessageEvent) => {
+      const targetWindow = screenFrameRef?.current?.contentWindow;
+      if (!targetWindow || event.source !== targetWindow) return;
+      if (
+        event.data &&
+        typeof event.data === "object" &&
+        ((event.data as { rakazoScreen?: unknown }).rakazoScreen === "connected" ||
+          (event.data as { rakazoScreen?: unknown }).rakazoScreen === "connecting")
+      ) {
+        postToggle(true);
+        return;
+      }
+      const parsed = parseDirectVncTeachMessage(event.data);
+      if (!parsed) return;
+      const recorded = toRecordingEvent(parsed);
+      if (!recorded) return;
+      void enqueueTeachComputerInput(botId, async () => {
+        await rpc.skills.appendEvent({ skillId, event: recorded }).catch(() => undefined);
+      });
+    };
+
+    window.addEventListener("message", onMessage);
+    return () => {
+      window.removeEventListener("message", onMessage);
+      frame?.removeEventListener("load", onFrameLoad);
+      postToggle(false);
+    };
+  }, [botId, directVnc, enabled, screenFrameRef, skill]);
+
+  useEffect(() => {
+    if (directVnc || !enabled || !skill || skill.status !== "recording") return;
     const overlay = rootRef.current;
     if (!overlay) return;
     const target: HTMLDivElement = overlay;
@@ -196,9 +352,9 @@ export function TeachCaptureOverlay({
       target.removeEventListener("contextmenu", onContextMenu);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [botId, enabled, height, skill, width]);
+  }, [botId, directVnc, enabled, height, skill, width]);
 
-  if (!enabled || !skill || skill.status !== "recording") return null;
+  if (directVnc || !enabled || !skill || skill.status !== "recording") return null;
 
   return (
     <div

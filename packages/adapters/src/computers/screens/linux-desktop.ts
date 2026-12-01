@@ -103,8 +103,37 @@ export function onBotScreen(
 }
 
 /** Provider SDKs supply only command execution, workspace paths, and protected port URLs. */
+const ENSURE_CACHE_TTL_MS = 60_000;
+
+type EnsuredScreen = {
+  env: DesktopEnvironment;
+  key: string;
+  layout: Omit<ReturnType<typeof screenPorts>, "viewPort" | "controlPort"> & {
+    viewPort: number;
+    controlPort: number;
+  };
+  token: string;
+};
+
 export class LinuxDesktop {
+  private readonly ensuredScreens = new Map<string, { screen: EnsuredScreen; expiresAt: number }>();
+
   constructor(private readonly host: LinuxDesktopHost) {}
+
+  private ensureCacheKey(computer: ComputerRef, key: string) {
+    return `${computer.providerRef}:${key}`;
+  }
+
+  private invalidateEnsured(computer: ComputerRef, key?: string) {
+    if (key !== undefined) {
+      this.ensuredScreens.delete(this.ensureCacheKey(computer, key));
+      return;
+    }
+    const prefix = `${computer.providerRef}:`;
+    for (const cacheKey of this.ensuredScreens.keys()) {
+      if (cacheKey.startsWith(prefix)) this.ensuredScreens.delete(cacheKey);
+    }
+  }
 
   private async run(
     computer: ComputerRef,
@@ -144,7 +173,7 @@ export class LinuxDesktop {
     return result.stdout;
   }
 
-  private async ensure(computer: ComputerRef, context: AdapterContext) {
+  private async ensure(computer: ComputerRef, context: AdapterContext): Promise<EnsuredScreen> {
     const env = await this.host.environment(computer, context);
     const key = screenSessionKey(context);
     const output = await this.run(
@@ -162,7 +191,36 @@ export class LinuxDesktop {
       viewPort: Number(ports.viewPort),
       controlPort: Number(ports.controlPort),
     };
-    return { env, key, layout, token: match[2]! };
+    const ensured: EnsuredScreen = { env, key, layout, token: match[2]! };
+    this.ensuredScreens.set(this.ensureCacheKey(computer, key), {
+      screen: ensured,
+      expiresAt: Date.now() + ENSURE_CACHE_TTL_MS,
+    });
+    return ensured;
+  }
+
+  /**
+   * Returns a recently ensured desktop layout without re-running the full desktop check script on
+   * every action/input; callers retry once with a fresh `ensure()` if the cached layout fails.
+   */
+  private async withEnsuredScreen<T>(
+    computer: ComputerRef,
+    context: AdapterContext,
+    work: (screen: EnsuredScreen) => Promise<T>,
+  ): Promise<T> {
+    const key = screenSessionKey(context);
+    const cacheKey = this.ensureCacheKey(computer, key);
+    const cached = this.ensuredScreens.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      try {
+        return await work(cached.screen);
+      } catch (error) {
+        if (context.signal.aborted) throw error;
+        this.ensuredScreens.delete(cacheKey);
+      }
+    }
+    const screen = await this.ensure(computer, context);
+    return work(screen);
   }
 
   async connectScreen(
@@ -235,8 +293,9 @@ export class LinuxDesktop {
   }
 
   async observe(computer: ComputerRef, context: AdapterContext) {
-    const { layout } = await this.ensure(computer, context);
-    return this.observeLayout(computer, layout, context);
+    return this.withEnsuredScreen(computer, context, ({ layout }) =>
+      this.observeLayout(computer, layout, context),
+    );
   }
 
   private async observeLayout(
@@ -255,29 +314,35 @@ export class LinuxDesktop {
   }
 
   async sendInput(computer: ComputerRef, input: ComputerInput, context: AdapterContext) {
-    const { layout } = await this.ensure(computer, context);
-    await this.run(computer, extraDisplayInputCommand(layout, input), context);
+    await this.withEnsuredScreen(computer, context, ({ layout }) =>
+      this.run(computer, extraDisplayInputCommand(layout, input), context),
+    );
   }
 
   async act(computer: ComputerRef, request: ComputerActionRequest, context: AdapterContext) {
-    const { layout, env, key } = await this.ensure(computer, context);
-    let completed = 0;
-    for (const action of boundedComputerActions(request.actions)) {
-      await this.run(
-        computer,
-        `export CHROME_USER_DATA_DIR=${shellQuote(browserProfilePathForScreen(key, env))} BROWSER=${browserLauncherPath(layout.displayNumber)}\n${browserActionCommand(action, layout, env)}`,
-        context,
-      );
-      completed += 1;
-    }
-    if (request.settleMs)
-      await this.run(computer, `sleep ${clampRounded(request.settleMs, 0, 5000) / 1000}`, context);
-    return {
-      completed,
-      ...(request.observe === false
-        ? {}
-        : { observation: await this.observeLayout(computer, layout, context) }),
-    };
+    return this.withEnsuredScreen(computer, context, async ({ layout, env, key }) => {
+      let completed = 0;
+      for (const action of boundedComputerActions(request.actions)) {
+        await this.run(
+          computer,
+          `export CHROME_USER_DATA_DIR=${shellQuote(browserProfilePathForScreen(key, env))} BROWSER=${browserLauncherPath(layout.displayNumber)}\n${browserActionCommand(action, layout, env)}`,
+          context,
+        );
+        completed += 1;
+      }
+      if (request.settleMs)
+        await this.run(
+          computer,
+          `sleep ${clampRounded(request.settleMs, 0, 5000) / 1000}`,
+          context,
+        );
+      return {
+        completed,
+        ...(request.observe === false
+          ? {}
+          : { observation: await this.observeLayout(computer, layout, context) }),
+      };
+    });
   }
 
   /** The page tools on this screen's Chrome, through the computer image's helper. */
@@ -335,6 +400,7 @@ export class LinuxDesktop {
   }
 
   async stopBrowsers(computer: ComputerRef, context: AdapterContext) {
+    this.invalidateEnsured(computer);
     const env = await this.host.environment(computer, context);
     await this.run(computer, stopAllDesktopBrowsersCommand(env), context);
   }
@@ -342,6 +408,7 @@ export class LinuxDesktop {
   async releaseScreen(computer: ComputerRef, context: AdapterContext) {
     const env = await this.host.environment(computer, context);
     const key = screenSessionKey(context);
+    this.invalidateEnsured(computer, key);
     if (context.keepScreenWarm && !context.cancelRunWork && !context.signal.aborted) {
       // Revoke the run's control and keep the display and browser for this bot's next run.
       // A stale fence (75) is already someone else's screen. If revocation is uncertain,

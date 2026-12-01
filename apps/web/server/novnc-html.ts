@@ -114,21 +114,132 @@ export function injectNovncStorageShim(
       window.ReactNativeWebView?.postMessage(JSON.stringify({ rakazoScreen }));
     } catch {}
   };
-  // A reconnected screen takes the keyboard back when the app asks; nothing else is accepted.
+  // A reconnected screen takes the keyboard back when the app asks, and interactive screens can
+  // mirror user inputs to the parent during Teach recording without blocking live VNC delivery.
+  let teachCapturing = false;
+  let teachPressed = null;
+  let teachMoveTimer = 0;
+  let teachPendingMove = null;
+  const teachPoint = (event) => {
+    const canvas = canvasOf();
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const w = canvas.width || 1280;
+    const h = canvas.height || 800;
+    const x = Math.round(Math.min(Math.max(0, ((event.clientX - rect.left) / rect.width) * w), w));
+    const y = Math.round(Math.min(Math.max(0, ((event.clientY - rect.top) / rect.height) * h), h));
+    return { x, y };
+  };
+  const postTeach = (rakazoTeachInput) => {
+    try {
+      window.parent.postMessage({ rakazoTeachInput }, "*");
+    } catch {}
+  };
+  const flushTeachMove = () => {
+    teachMoveTimer = 0;
+    if (!teachPendingMove) return;
+    const move = teachPendingMove;
+    teachPendingMove = null;
+    postTeach(move);
+  };
+  const onTeachPointerDown = (event) => {
+    const canvas = canvasOf();
+    if (!canvas || event.target !== canvas) return;
+    const button = event.button === 0 ? "left" : event.button === 2 ? "right" : null;
+    if (!button || teachPressed) return;
+    const point = teachPoint(event);
+    if (!point) return;
+    teachPressed = { id: event.pointerId, button };
+    postTeach({ kind: "pointer", type: "down", button, x: point.x, y: point.y });
+  };
+  const onTeachPointerMove = (event) => {
+    if (!teachPressed || teachPressed.id !== event.pointerId) return;
+    const point = teachPoint(event);
+    if (!point) return;
+    if (!(event.buttons & (teachPressed.button === "left" ? 1 : 2))) {
+      const button = teachPressed.button;
+      teachPressed = null;
+      if (teachMoveTimer) { clearTimeout(teachMoveTimer); teachMoveTimer = 0; }
+      teachPendingMove = null;
+      postTeach({ kind: "pointer", type: "up", button, x: point.x, y: point.y });
+      return;
+    }
+    teachPendingMove = { kind: "pointer", type: "move", button: teachPressed.button, x: point.x, y: point.y };
+    if (!teachMoveTimer) teachMoveTimer = setTimeout(flushTeachMove, 120);
+  };
+  const onTeachPointerUp = (event) => {
+    if (!teachPressed || teachPressed.id !== event.pointerId) return;
+    const button = teachPressed.button;
+    teachPressed = null;
+    const point = teachPoint(event);
+    if (teachMoveTimer) { clearTimeout(teachMoveTimer); teachMoveTimer = 0; }
+    if (teachPendingMove && point) {
+      teachPendingMove = null;
+      postTeach({ kind: "pointer", type: "move", button, x: point.x, y: point.y });
+    }
+    if (point) postTeach({ kind: "pointer", type: "up", button, x: point.x, y: point.y });
+  };
+  const onTeachWheel = (event) => {
+    const canvas = canvasOf();
+    if (!canvas || event.target !== canvas) return;
+    const point = teachPoint(event);
+    if (!point) return;
+    const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const delta = sideways ? event.deltaX : event.deltaY;
+    const direction = sideways ? (delta < 0 ? "left" : "right") : delta < 0 ? "up" : "down";
+    const amount = Math.min(20, Math.max(1, Math.round(Math.abs(delta) / 80) || 1));
+    postTeach({ kind: "scroll", direction, amount, x: point.x, y: point.y });
+  };
+  const onTeachKeyDown = (event) => {
+    if (typeof event.key !== "string" || !event.key) return;
+    postTeach({
+      kind: "key",
+      key: event.key,
+      metaKey: Boolean(event.metaKey),
+      ctrlKey: Boolean(event.ctrlKey),
+      altKey: Boolean(event.altKey),
+    });
+  };
+  const setTeachCapture = (active) => {
+    if (${viewOnly}) return;
+    const next = Boolean(active);
+    if (next === teachCapturing) return;
+    teachCapturing = next;
+    teachPressed = null;
+    teachPendingMove = null;
+    if (teachMoveTimer) { clearTimeout(teachMoveTimer); teachMoveTimer = 0; }
+    const method = next ? "addEventListener" : "removeEventListener";
+    if (typeof window[method] !== "function") return;
+    window[method]("pointerdown", onTeachPointerDown, true);
+    window[method]("pointermove", onTeachPointerMove, true);
+    window[method]("pointerup", onTeachPointerUp, true);
+    window[method]("pointercancel", onTeachPointerUp, true);
+    window[method]("wheel", onTeachWheel, true);
+    window[method]("keydown", onTeachKeyDown, true);
+    if (next) {
+      try { canvasOf()?.focus(); } catch {}
+    }
+  };
   window.addEventListener("message", (event) => {
     const data = event.data;
     if (
       event.source !== window.parent ||
       !data ||
       typeof data !== "object" ||
-      Object.keys(data).length !== 1 ||
-      data.rakazoScreenFocus !== true
+      Object.keys(data).length !== 1
     )
       return;
-    const canvas = canvasOf();
-    try {
-      canvas?.focus();
-    } catch {}
+    if (data.rakazoScreenFocus === true) {
+      const canvas = canvasOf();
+      try {
+        canvas?.focus();
+      } catch {}
+      return;
+    }
+    if (typeof data.rakazoTeachCapture === "boolean") {
+      setTeachCapture(data.rakazoTeachCapture);
+    }
   });
   // The mobile app types through window.rakazoComputerKeyboard and treats its presence as "ready".
   // Rakazo's own embed page installs that bridge itself, in the same run that builds the canvas; a
@@ -221,7 +332,10 @@ export function injectNovncStorageShim(
   else observe();
 })();
 </script>`;
-  const renamed = html.replace(/<title>\s*Rakazo computer\s*<\/title>/i, "<title>Job Bot computer</title>");
+  const renamed = html.replace(
+    /<title>\s*Rakazo computer\s*<\/title>/i,
+    "<title>Job Bot computer</title>",
+  );
   return renamed.includes("<head>")
     ? renamed.replace("<head>", `<head>${shim}`)
     : renamed.replace(/<script\b/i, `${shim}<script`);

@@ -559,4 +559,121 @@ describe("noVNC frame state report", () => {
     p.mutate();
     expect(p.posted).toEqual([{ rakazoScreen: "loading" }]);
   });
+
+  it("mirrors canvas pointer, scroll, and keyboard inputs during direct-VNC teach capture without blocking events", () => {
+    const windowListeners: Record<string, (event: unknown) => void> = {};
+    const removed: string[] = [];
+    const posted: unknown[] = [];
+    const canvas = {
+      width: 1280,
+      height: 800,
+      focused: 0,
+      focus() {
+        this.focused += 1;
+      },
+      getBoundingClientRect: () => ({ left: 100, top: 50, width: 640, height: 400 }),
+    };
+    const root = { classList: { contains: () => false }, getAttribute: () => null };
+    const document = {
+      documentElement: root,
+      readyState: "complete",
+      getElementById: () => null,
+      querySelector: () => canvas,
+      addEventListener() {},
+    };
+    const window = {
+      parent: { postMessage: (data: unknown) => posted.push(data) },
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        windowListeners[type] = listener;
+      },
+      removeEventListener: (type: string) => {
+        removed.push(type);
+        delete windowListeners[type];
+      },
+    };
+    class MutationObserver {
+      observe() {}
+    }
+    const script = injectNovncStorageShim("<head>").match(/<script>([\s\S]*)<\/script>/)?.[1] ?? "";
+    new Function("window", "document", "MutationObserver", "Object", script)(
+      window,
+      document,
+      MutationObserver,
+      Object,
+    );
+    posted.length = 0;
+
+    // Non-parent toggle is ignored.
+    windowListeners.message?.({ source: {}, data: { rakazoTeachCapture: true } });
+    expect(windowListeners.pointerdown).toBeUndefined();
+
+    // Parent toggle attaches listeners and focuses canvas.
+    windowListeners.message?.({ source: window.parent, data: { rakazoTeachCapture: true } });
+    expect(canvas.focused).toBe(1);
+    expect(windowListeners.pointerdown).toBeTypeOf("function");
+
+    let prevented = false;
+    const preventDefault = () => {
+      prevented = true;
+    };
+    windowListeners.pointerdown?.({
+      target: canvas,
+      button: 0,
+      pointerId: 1,
+      clientX: 420,
+      clientY: 250,
+      preventDefault,
+    });
+    windowListeners.pointerup?.({
+      target: canvas,
+      button: 0,
+      pointerId: 1,
+      clientX: 420,
+      clientY: 250,
+      preventDefault,
+    });
+    windowListeners.wheel?.({
+      target: canvas,
+      deltaX: 0,
+      deltaY: 160,
+      clientX: 420,
+      clientY: 250,
+      preventDefault,
+    });
+    windowListeners.keydown?.({
+      key: "a",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      preventDefault,
+    });
+
+    expect(prevented).toBe(false);
+    expect(posted).toEqual([
+      { rakazoTeachInput: { kind: "pointer", type: "down", button: "left", x: 640, y: 400 } },
+      { rakazoTeachInput: { kind: "pointer", type: "up", button: "left", x: 640, y: 400 } },
+      {
+        rakazoTeachInput: {
+          kind: "scroll",
+          direction: "down",
+          amount: 2,
+          x: 640,
+          y: 400,
+        },
+      },
+      {
+        rakazoTeachInput: {
+          kind: "key",
+          key: "a",
+          metaKey: false,
+          ctrlKey: false,
+          altKey: false,
+        },
+      },
+    ]);
+
+    windowListeners.message?.({ source: window.parent, data: { rakazoTeachCapture: false } });
+    expect(removed).toContain("pointerdown");
+    expect(removed).toContain("keydown");
+  });
 });

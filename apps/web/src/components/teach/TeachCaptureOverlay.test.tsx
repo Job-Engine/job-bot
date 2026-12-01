@@ -9,7 +9,13 @@ import { TeachCaptureOverlay } from "./TeachCaptureOverlay";
 const computerInput = vi.hoisted(() =>
   vi.fn(async (_input: { payload: unknown }) => ({ ok: true })),
 );
-vi.mock("../../lib/query/rpc", () => ({ rpc: { computer: { input: computerInput } } }));
+const appendEvent = vi.hoisted(() => vi.fn(async () => ({ ok: true })));
+vi.mock("../../lib/query/rpc", () => ({
+  rpc: {
+    computer: { input: computerInput },
+    skills: { appendEvent },
+  },
+}));
 
 const skill = {
   id: "skill-1",
@@ -38,6 +44,7 @@ const escapeInput = { botId: "bot-1", kind: "key", payload: { key: "Escape", ski
 
 afterEach(() => {
   computerInput.mockClear();
+  appendEvent.mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -222,4 +229,73 @@ it("releases a supported button while an unsupported button stays held", async (
       { type: "up", button: "left", x: 30, y: 0, skillId: skill.id },
     ]),
   );
+});
+
+it("records mirrored direct-VNC events via skills.appendEvent without rendering a blocking overlay", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const posted: unknown[] = [];
+  const fakeWindow = { postMessage: (data: unknown) => posted.push(data) } as unknown as Window;
+  const fakeFrame = {
+    contentWindow: fakeWindow,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  } as unknown as HTMLIFrameElement;
+  const frameRef = { current: fakeFrame };
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(
+      <TeachCaptureOverlay
+        botId="bot-1"
+        skill={skill}
+        enabled
+        directVnc
+        screenFrameRef={frameRef}
+      />,
+    );
+  });
+
+  // No blocking overlay div over the noVNC iframe.
+  expect(container.firstElementChild).toBeNull();
+  expect(posted).toEqual([{ rakazoTeachCapture: true }]);
+
+  await act(async () => {
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: fakeWindow,
+        data: {
+          rakazoTeachInput: { kind: "pointer", type: "down", button: "left", x: 100, y: 200 },
+        },
+      }),
+    );
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: fakeWindow,
+        data: { rakazoTeachInput: { kind: "key", key: "Enter" } },
+      }),
+    );
+  });
+
+  await vi.waitFor(() => expect(appendEvent).toHaveBeenCalledTimes(2));
+  expect(computerInput).not.toHaveBeenCalled();
+  expect(appendEvent).toHaveBeenNthCalledWith(1, {
+    skillId: skill.id,
+    event: expect.objectContaining({
+      kind: "pointer",
+      type: "down",
+      button: "left",
+      x: 100,
+      y: 200,
+    }),
+  });
+  expect(appendEvent).toHaveBeenNthCalledWith(2, {
+    skillId: skill.id,
+    event: expect.objectContaining({ kind: "key", key: "Enter" }),
+  });
+
+  act(() => root.unmount());
+  expect(posted.at(-1)).toEqual({ rakazoTeachCapture: false });
+  container.remove();
 });

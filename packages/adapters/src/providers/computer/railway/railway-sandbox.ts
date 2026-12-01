@@ -1,4 +1,6 @@
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type {
   AdapterContext,
   CommandRequest,
@@ -65,12 +67,17 @@ const GONE_STATUSES = new Set<SandboxStatus>(["DESTROYED", "DESTROYING", "FAILED
 const CREATING_STALE_MS = 10 * 60_000;
 // Railway's longest finite idle timeout on any plan.
 const MAX_IDLE_TIMEOUT_MINUTES = 120;
+const CONNECT_CACHE_TTL_MS = 60_000;
+const TAR_IMPORT_CHUNK_BYTES = 4 * 1024 * 1024;
+const TAR_EXPORT_MIN_FILES = 8;
+const TAR_SENTINEL = "RAKAZO_TAR_OK";
 
 export interface RailwaySandboxOptions {
   token: string;
   environmentId: string;
   maxWorkspaceFileBytes?: string;
   region?: string;
+  baseCheckpoint?: string;
   unreferencedMachines?: UnreferencedMachineRecords;
 }
 
@@ -109,11 +116,24 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
 
   private readonly region: string | undefined;
 
+  private readonly baseCheckpointOption: string | undefined;
+
   private readonly machines: UnreferencedMachineRecords | undefined;
+
+  private readonly connectedSandboxes = new Map<string, { sandbox: Sandbox; expiresAt: number }>();
+
+  private readonly freshBlankSandboxes = new Set<string>();
+
+  private readonly tarReadySandboxes = new Set<string>();
+
+  private readonly baseCheckpointInFlight = new Map<string, Promise<void>>();
+
+  private ephemeralUnsupported = false;
 
   constructor({
     maxWorkspaceFileBytes,
     region,
+    baseCheckpoint,
     unreferencedMachines,
     ...options
   }: RailwaySandboxOptions) {
@@ -127,6 +147,7 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
       .default(64 * 1024 * 1024)
       .parse(maxWorkspaceFileBytes);
     this.region = region;
+    this.baseCheckpointOption = baseCheckpoint;
     // Node's native WebSocket can recurse when the SDK closes a failed handshake.
     this.options = {
       ...options,
@@ -171,14 +192,17 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
           this.ref(request.providerRef, request.botId, false),
           context,
         );
-        if (sandbox.status === "RUNNING" && sandbox.networkIsolation === "PRIVATE")
+        if (sandbox.status === "RUNNING" && sandbox.networkIsolation === "PRIVATE") {
+          this.cacheSandbox(sandbox);
           return this.ref(sandbox.id, request.botId, false);
+        }
         if (
           sandbox.status === "CREATING" &&
           Date.now() - Date.parse(sandbox.createdAt) < CREATING_STALE_MS
         )
           throw new Error("Railway computer is still starting");
         // Replace stuck, ended, and non-PRIVATE sandboxes; the portable home restores the workspace.
+        this.evictCachedSandbox(sandbox.id);
         await remove(railway, sandbox);
       } catch (error) {
         if (!(error instanceof railway.SandboxNotFoundError)) throw error;
@@ -186,32 +210,57 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     }
     let sandbox: Sandbox;
     let createdId: string | undefined;
-    const create = (idleTimeoutMinutes?: number) =>
-      railway.Sandbox.create({
-        ...this.options,
-        fetch: async (input, init) => {
-          // Finish the bounded request so cancellation cannot hide a created sandbox's ID.
-          let learned: string | undefined;
-          const response = await railwayFetch(input, init, (id) => {
-            createdId = learned = id;
+    let bootedFromCheckpoint = false;
+    const baseCheckpoint = this.resolveBaseCheckpointName();
+    const createOptions = (idleTimeoutMinutes?: number) => ({
+      ...this.options,
+      fetch: async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        // Finish the bounded request so cancellation cannot hide a created sandbox's ID.
+        let learned: string | undefined;
+        const response = await railwayFetch(input, init, (id) => {
+          createdId = learned = id;
+        });
+        // Before the SDK waits for the sandbox to start, which can fail or outlive this process.
+        if (learned) {
+          await recordUnreferencedMachine(this.machines, {
+            provider: "railway",
+            machineId: learned,
+            homeKey: request.botId,
           });
-          // Before the SDK waits for the sandbox to start, which can fail or outlive this process.
-          if (learned) {
-            await recordUnreferencedMachine(this.machines, {
-              provider: "railway",
-              machineId: learned,
-              homeKey: request.botId,
-            });
+        }
+        context.signal.throwIfAborted();
+        return response;
+      },
+      ...(idleTimeoutMinutes !== undefined && { idleTimeoutMinutes }),
+      // Railway public domains require the sandbox to join the private network.
+      networkIsolation: "PRIVATE" as const,
+      domains: [{ port: SCREEN_PORT }],
+      ...(this.region && { region: this.region }),
+    });
+    const create = async (idleTimeoutMinutes?: number) => {
+      const opts = createOptions(idleTimeoutMinutes);
+      if (baseCheckpoint) {
+        try {
+          const fromCheckpoint = await railway.Sandbox.create(baseCheckpoint, opts);
+          bootedFromCheckpoint = true;
+          return fromCheckpoint;
+        } catch (error) {
+          // If the base checkpoint hasn't been captured yet, fall back to a blank sandbox and
+          // capture it cleanly right after desktop preparation completes.
+          if (
+            createdId ||
+            context.signal.aborted ||
+            !(
+              error instanceof railway.SandboxNotFoundError ||
+              hasRailwayErrorCode(railway, error, "NOT_FOUND")
+            )
+          ) {
+            throw error;
           }
-          context.signal.throwIfAborted();
-          return response;
-        },
-        ...(idleTimeoutMinutes !== undefined && { idleTimeoutMinutes }),
-        // Railway public domains require the sandbox to join the private network.
-        networkIsolation: "PRIVATE",
-        domains: [{ port: SCREEN_PORT }],
-        ...(this.region && { region: this.region }),
-      });
+        }
+      }
+      return railway.Sandbox.create(opts);
+    };
     try {
       try {
         sandbox = await create(railwayIdleTimeoutMinutes());
@@ -244,6 +293,10 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
       await this.deleteUnreferenced(sandbox.id, request.botId);
       context.signal.throwIfAborted();
     }
+    this.cacheSandbox(sandbox);
+    if (baseCheckpoint && !bootedFromCheckpoint) {
+      this.freshBlankSandboxes.add(sandbox.id);
+    }
     return this.ref(sandbox.id, request.botId, true);
   }
 
@@ -252,8 +305,11 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     try {
       const sandbox = await this.lookup(computer, context);
       // Provisioning replaces a sandbox without PRIVATE networking.
-      return sandbox.status === "RUNNING" && sandbox.networkIsolation === "PRIVATE";
+      const ok = sandbox.status === "RUNNING" && sandbox.networkIsolation === "PRIVATE";
+      if (!ok) this.evictCachedSandbox(computer.providerRef);
+      return ok;
     } catch (error) {
+      this.evictCachedSandbox(computer.providerRef);
       if (error instanceof SandboxNotFoundError) return false;
       throw error;
     }
@@ -261,13 +317,21 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
 
   async prepare(computer: ComputerRef, context: AdapterContext): Promise<void> {
     // The proxy config travels in the environment so credentials never reach a command line.
-    await this.checked(
+    const output = await this.checked(
       computer,
       PREPARE_RAILWAY_DESKTOP,
       context,
       300_000,
       computerProxyPrepareEnv(),
     );
+    if (output.includes(TAR_SENTINEL)) {
+      this.tarReadySandboxes.add(computer.providerRef);
+    }
+    const checkpointName = this.resolveBaseCheckpointName();
+    if (checkpointName && this.freshBlankSandboxes.delete(computer.providerRef)) {
+      // Capture BEFORE restoreComputerWorkspace writes any user data onto this sandbox.
+      await this.captureBaseCheckpointOnce(computer, checkpointName, context);
+    }
   }
 
   async *execute(
@@ -277,14 +341,18 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
   ): AsyncIterable<ProcessEvent> {
     const request = onBotScreen(requested, context, DISPLAY_START);
     try {
-      const sandbox = await this.connect(computer, context);
-      const result = await sandbox.exec(sandboxCommandArgv(request).map(shellQuote).join(" "), {
-        cwd: workspaceCwd(WORKSPACE, request.cwd),
-        env: { ...COMPUTER_CACHE_ENV, ...request.env },
-        timeoutSec: boundedSandboxCommandTimeoutMs(request.timeoutMs) / 1_000,
-        maxOutputBytes: MAX_RESPONSE_BYTES,
-        signal: context.signal,
-      });
+      const result = await this.execInSandbox(
+        computer,
+        sandboxCommandArgv(request).map(shellQuote).join(" "),
+        {
+          cwd: workspaceCwd(WORKSPACE, request.cwd),
+          env: { ...COMPUTER_CACHE_ENV, ...request.env },
+          timeoutSec: boundedSandboxCommandTimeoutMs(request.timeoutMs) / 1_000,
+          maxOutputBytes: MAX_RESPONSE_BYTES,
+          signal: context.signal,
+        },
+        context,
+      );
       if (result.truncated)
         throw new Error(`Railway command output exceeds ${MAX_RESPONSE_BYTES} bytes`);
       if (result.stdout) yield { type: "stdout", data: result.stdout };
@@ -377,6 +445,15 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
       if (limits && listed.length > limits.maxFiles) throw new WorkspaceTooLargeError("files");
       if (limits && listedBytes > limits.maxBytes) throw new WorkspaceTooLargeError("bytes");
     }
+    // Fast path: pack validated files into one compressed tar archive when `tar` is confirmed
+    // available and there are enough files that individual SDK reads dominate sleep latency.
+    if (listed.length >= TAR_EXPORT_MIN_FILES && this.tarReadySandboxes.has(computer.providerRef)) {
+      const archived = await this.tryExportWorkspaceTar(sandbox, listed, context);
+      if (archived) {
+        for (const file of archived) yield file;
+        return;
+      }
+    }
     const growing: Array<{ path: string; executable: boolean }> = [];
     for (const files of batchesOf(listed, 4, (file) => file.size)) {
       context.signal.throwIfAborted();
@@ -433,6 +510,10 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     });
     if (privacy.exitCode !== 0 || privacy.timedOut)
       throw new Error("could not protect Railway workspace permissions");
+    if (this.tarReadySandboxes.has(computer.providerRef)) {
+      await this.importWorkspaceTarStreamed(sandbox, files, context);
+      return;
+    }
     const permissions = new Map<number, string[]>([
       [0o600, []],
       [0o700, []],
@@ -467,6 +548,131 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     }
   }
 
+  /**
+   * Streams incoming workspace files in bounded compressed tar chunks (<= 4 MiB uncompressed each)
+   * so restoring a multi-hundred-file browser profile takes seconds while keeping memory bounded.
+   */
+  private async importWorkspaceTarStreamed(
+    sandbox: Sandbox,
+    files: AsyncIterable<PortableFile>,
+    context: AdapterContext,
+  ): Promise<void> {
+    let chunk: PortableFile[] = [];
+    let chunkBytes = 0;
+    const flushChunk = async () => {
+      if (chunk.length === 0) return;
+      const batch = chunk;
+      chunk = [];
+      chunkBytes = 0;
+      const ok = await this.tryImportWorkspaceTar(sandbox, batch, context);
+      if (!ok) {
+        // Fall back to direct writes for this chunk if tar extraction failed unexpectedly.
+        for (const file of batch) {
+          const target = workspacePath(WORKSPACE, file.path);
+          await sandbox.files.write(target, file.content, {
+            mode: file.executable ? 0o700 : 0o600,
+          });
+        }
+      }
+    };
+    for await (const file of files) {
+      context.signal.throwIfAborted();
+      if (chunk.length > 0 && chunkBytes + file.content.byteLength > TAR_IMPORT_CHUNK_BYTES) {
+        await flushChunk();
+      }
+      chunk.push(file);
+      chunkBytes += file.content.byteLength;
+      if (chunkBytes >= TAR_IMPORT_CHUNK_BYTES) {
+        await flushChunk();
+      }
+    }
+    await flushChunk();
+  }
+
+  private async tryImportWorkspaceTar(
+    sandbox: Sandbox,
+    files: PortableFile[],
+    context: AdapterContext,
+  ): Promise<boolean> {
+    const archivePath = `/tmp/rakazo-restore-${randomUUID()}.tar.gz`;
+    try {
+      const compressed = gzipSync(packPortableFilesTar(files), { level: 1 });
+      await sandbox.files.write(archivePath, compressed);
+      const extract = await sandbox.exec(
+        [
+          "set -eu",
+          `tar -xzf ${shellQuote(archivePath)} -C ${shellQuote(WORKSPACE)} --no-same-owner`,
+          `rm -f ${shellQuote(archivePath)}`,
+          `printf '${TAR_SENTINEL}\\n'`,
+        ].join("\n"),
+        { timeoutSec: 120, signal: context.signal },
+      );
+      if (extract.exitCode === 0 && !extract.timedOut && extract.stdout.includes(TAR_SENTINEL)) {
+        return true;
+      }
+      await sandbox.exec(`rm -f ${shellQuote(archivePath)}`, { timeoutSec: 15 }).catch(() => {});
+      return false;
+    } catch (error) {
+      if (context.signal.aborted) throw error;
+      await sandbox.exec(`rm -f ${shellQuote(archivePath)}`, { timeoutSec: 15 }).catch(() => {});
+      return false;
+    }
+  }
+
+  private async tryExportWorkspaceTar(
+    sandbox: Sandbox,
+    listed: Array<{ path: string; executable: boolean; size: number }>,
+    context: AdapterContext,
+  ): Promise<PortableFile[] | null> {
+    const tag = randomUUID();
+    const listPath = `/tmp/rakazo-export-list-${tag}`;
+    const archivePath = `/tmp/rakazo-export-${tag}.tar.gz`;
+    try {
+      const manifest = listed.map((file) => file.path).join("\0");
+      await sandbox.files.write(listPath, manifest);
+      const pack = await sandbox.exec(
+        [
+          "set -eu",
+          `tar -czf ${shellQuote(archivePath)} -C ${shellQuote(WORKSPACE)} --null -T ${shellQuote(listPath)}`,
+          `rm -f ${shellQuote(listPath)}`,
+          `printf '${TAR_SENTINEL}\\n'`,
+        ].join("\n"),
+        { timeoutSec: 120, signal: context.signal },
+      );
+      if (pack.exitCode !== 0 || pack.timedOut || !pack.stdout.includes(TAR_SENTINEL)) {
+        await sandbox
+          .exec(`rm -f ${shellQuote(listPath)} ${shellQuote(archivePath)}`, { timeoutSec: 15 })
+          .catch(() => {});
+        return null;
+      }
+      const compressed = await sandbox.files.read(archivePath, { format: "bytes" });
+      await sandbox.exec(`rm -f ${shellQuote(archivePath)}`, { timeoutSec: 15 }).catch(() => {});
+      const tarBytes = gunzipSync(compressed);
+      const byPath = new Map(listed.map((file) => [file.path, file]));
+      const unpacked = unpackPortableFilesTar(tarBytes);
+      const out: PortableFile[] = [];
+      for (const entry of unpacked) {
+        if (entry.content.byteLength > this.maxWorkspaceFileBytes) {
+          throw new WorkspaceTooLargeError("bytes");
+        }
+        const meta = byPath.get(entry.path);
+        if (!meta) continue;
+        out.push({
+          path: meta.path,
+          executable: meta.executable,
+          content: entry.content,
+        });
+      }
+      return out;
+    } catch (error) {
+      if (error instanceof WorkspaceTooLargeError || context.signal.aborted) throw error;
+      await sandbox
+        .exec(`rm -f ${shellQuote(listPath)} ${shellQuote(archivePath)}`, { timeoutSec: 15 })
+        .catch(() => {});
+      return null;
+    }
+  }
+
   async keepAlive(computer: ComputerRef) {
     const railway = await loadRailway();
     const sandbox = usable(
@@ -490,6 +696,9 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
   }
 
   private async delete(id: string, signal?: AbortSignal) {
+    this.evictCachedSandbox(id);
+    this.freshBlankSandboxes.delete(id);
+    this.tarReadySandboxes.delete(id);
     const railway = await loadRailway();
     const options = signal ? { ...this.options, fetch: fetchUntil(signal) } : this.options;
     try {
@@ -512,6 +721,68 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     );
   }
 
+  private resolveBaseCheckpointName(): string | undefined {
+    const raw = (this.baseCheckpointOption ?? process.env.RAILWAY_SANDBOX_BASE_CHECKPOINT)?.trim();
+    if (!raw || raw === "0" || raw.toLowerCase() === "false") return undefined;
+    return raw === "auto" ? DEFAULT_BASE_CHECKPOINT_NAME : raw;
+  }
+
+  private async captureBaseCheckpointOnce(
+    computer: ComputerRef,
+    checkpointName: string,
+    context: AdapterContext,
+  ): Promise<void> {
+    const inFlight = this.baseCheckpointInFlight.get(checkpointName);
+    if (inFlight) {
+      await inFlight;
+      return;
+    }
+    const capture = (async () => {
+      try {
+        const sandbox = await this.connectForExec(computer, context);
+        if (typeof sandbox.checkpoint === "function") {
+          await sandbox.checkpoint(checkpointName);
+        }
+      } catch {
+        // Best-effort acceleration: a checkpoint capture failure never blocks the user's boot.
+      }
+    })().finally(() => {
+      if (this.baseCheckpointInFlight.get(checkpointName) === capture) {
+        this.baseCheckpointInFlight.delete(checkpointName);
+      }
+    });
+    this.baseCheckpointInFlight.set(checkpointName, capture);
+    await capture;
+  }
+
+  private cacheSandbox(sandbox: Sandbox) {
+    if (sandbox.status === "RUNNING" && sandbox.networkIsolation === "PRIVATE") {
+      this.connectedSandboxes.set(sandbox.id, {
+        sandbox,
+        expiresAt: Date.now() + CONNECT_CACHE_TTL_MS,
+      });
+    }
+  }
+
+  private evictCachedSandbox(id: string) {
+    this.connectedSandboxes.delete(id);
+  }
+
+  private async connectForExec(computer: ComputerRef, context: AdapterContext) {
+    const cached = this.connectedSandboxes.get(computer.providerRef);
+    if (
+      cached &&
+      cached.expiresAt > Date.now() &&
+      cached.sandbox.status === "RUNNING" &&
+      cached.sandbox.networkIsolation === "PRIVATE"
+    ) {
+      return cached.sandbox;
+    }
+    const sandbox = await this.connect(computer, context);
+    this.cacheSandbox(sandbox);
+    return sandbox;
+  }
+
   private async connect(computer: ComputerRef, context: AdapterContext) {
     const sandbox = await this.lookup(computer, context);
     return usable(await loadRailway(), sandbox);
@@ -529,6 +800,31 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     });
   }
 
+  private async execInSandbox(
+    computer: ComputerRef,
+    command: string,
+    options: Parameters<Sandbox["exec"]>[1],
+    context: AdapterContext,
+  ) {
+    const sandbox = await this.connectForExec(computer, context);
+    const runWith = async (useEphemeral: boolean) =>
+      sandbox.exec(command, useEphemeral ? { ...options, ephemeral: true } : options);
+    try {
+      return await runWith(!this.ephemeralUnsupported);
+    } catch (error) {
+      if (
+        !this.ephemeralUnsupported &&
+        error instanceof Error &&
+        error.name === "ExecControlUnsupportedError"
+      ) {
+        this.ephemeralUnsupported = true;
+        return runWith(false);
+      }
+      this.evictCachedSandbox(computer.providerRef);
+      throw error;
+    }
+  }
+
   private async run(
     computer: ComputerRef,
     command: string,
@@ -536,13 +832,17 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     timeoutMs = 120_000,
     env: Record<string, string> = {},
   ) {
-    const sandbox = await this.connect(computer, context);
-    return sandbox.exec(`bash -c ${shellQuote(command)}`, {
-      env: { ...COMPUTER_CACHE_ENV, ...env },
-      timeoutSec: timeoutMs / 1_000,
-      maxOutputBytes: MAX_RESPONSE_BYTES,
-      signal: context.signal,
-    });
+    return this.execInSandbox(
+      computer,
+      `bash -c ${shellQuote(command)}`,
+      {
+        env: { ...COMPUTER_CACHE_ENV, ...env },
+        timeoutSec: timeoutMs / 1_000,
+        maxOutputBytes: MAX_RESPONSE_BYTES,
+        signal: context.signal,
+      },
+      context,
+    );
   }
 
   private async checked(
@@ -556,6 +856,7 @@ export class RailwaySandboxProvider extends LinuxDesktopSandbox implements Sandb
     if (result.exitCode !== 0 || result.timedOut || result.truncated) {
       throw new Error(result.stderr || "could not prepare Railway computer");
     }
+    return result.stdout;
   }
 
   private ref(id: string, botId: string, fresh: boolean): ComputerRef {
@@ -746,11 +1047,112 @@ function railwayErrorCode(error: unknown) {
   return extensions?.code ?? "REQUEST_FAILED";
 }
 
+const PREPARE_RAILWAY_DESKTOP_BODY = [PREPARE_LINUX_DESKTOP, INSTALL_LINUX_BROWSER].join("\n");
+
+const PREPARE_SCRIPT_HASH = createHash("sha256")
+  .update(PREPARE_RAILWAY_DESKTOP_BODY)
+  .digest("hex")
+  .slice(0, 12);
+
+const PREPARE_MARKER_PATH = `/etc/rakazo-desktop-prepared-${PREPARE_SCRIPT_HASH}`;
+export const DEFAULT_BASE_CHECKPOINT_NAME = `rakazo-desktop-${PREPARE_SCRIPT_HASH}`;
+
 const PREPARE_RAILWAY_DESKTOP = [
   "set -eu",
   "exec 9>/tmp/rakazo-prepare.lock; flock -w 300 9",
+  `if [ ! -f ${PREPARE_MARKER_PATH} ] || ! command -v Xvfb >/dev/null 2>&1 || { ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; }; then`,
   PREPARE_LINUX_DESKTOP,
   INSTALL_LINUX_BROWSER,
+  `  (touch ${PREPARE_MARKER_PATH} 2>/dev/null || sudo -n touch ${PREPARE_MARKER_PATH} 2>/dev/null || true)`,
+  "fi",
   PREPARE_COMPUTER_PROXY,
   `mkdir -p ${WORKSPACE}/.browser-profiles`,
+  `command -v tar >/dev/null 2>&1 && printf '${TAR_SENTINEL}\\n' || true`,
 ].join("\n");
+
+/** Write a POSIX ustar tar archive (with GNU 'L' longname headers for paths > 100 bytes). */
+function packPortableFilesTar(files: PortableFile[]): Buffer {
+  const chunks: Buffer[] = [];
+  const writeHeader = (name: string, size: number, mode: number, typeflag: string) => {
+    const header = Buffer.alloc(512, 0);
+    header.write(name.slice(0, 100), 0, 100, "utf8");
+    header.write(`${mode.toString(8).padStart(7, "0")}\0`, 100, 8, "ascii");
+    header.write("0000000\0", 108, 8, "ascii");
+    header.write("0000000\0", 116, 8, "ascii");
+    header.write(`${size.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write("00000000000\0", 136, 12, "ascii");
+    header.fill(0x20, 148, 156);
+    header.write(typeflag, 156, 1, "ascii");
+    header.write("ustar\0", 257, 6, "ascii");
+    header.write("00", 263, 2, "ascii");
+    let checksum = 0;
+    for (let i = 0; i < 512; i += 1) checksum += header[i]!;
+    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    chunks.push(header);
+  };
+  const pushPadded = (data: Uint8Array) => {
+    chunks.push(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    const rem = data.byteLength % 512;
+    if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0));
+  };
+  for (const file of files) {
+    const safePath = normalizeWorkspacePath(file.path);
+    const pathBytes = Buffer.from(safePath, "utf8");
+    if (pathBytes.byteLength > 100) {
+      const longPayload = Buffer.concat([pathBytes, Buffer.from([0])]);
+      writeHeader("././@LongLink", longPayload.byteLength, 0o644, "L");
+      pushPadded(longPayload);
+    }
+    writeHeader(safePath, file.content.byteLength, file.executable ? 0o700 : 0o600, "0");
+    pushPadded(file.content);
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(chunks);
+}
+
+/** Parse a POSIX ustar / GNU tar buffer back into normalized regular file entries. */
+function unpackPortableFilesTar(tar: Buffer): Array<{ path: string; content: Uint8Array }> {
+  const results: Array<{ path: string; content: Uint8Array }> = [];
+  let offset = 0;
+  let nextLongName: string | undefined;
+  while (offset + 512 <= tar.byteLength) {
+    const header = tar.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+    const rawName = readTarString(header, 0, 100);
+    const rawPrefix = readTarString(header, 345, 155);
+    const sizeText = readTarString(header, 124, 12).trim();
+    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
+    const typeflag = String.fromCharCode(header[156] || 0x30);
+    offset += 512;
+    if (!Number.isSafeInteger(size) || size < 0 || offset + size > tar.byteLength) break;
+    const body = tar.subarray(offset, offset + size);
+    offset += Math.ceil(size / 512) * 512;
+    if (typeflag === "L") {
+      nextLongName = body.toString("utf8").replace(/\0+$/, "");
+      continue;
+    }
+    const fullName = nextLongName ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    nextLongName = undefined;
+    if (typeflag !== "0" && typeflag !== "\0") continue;
+    const cleaned = fullName.replace(/^\.\//, "");
+    if (!cleaned) continue;
+    results.push({
+      path: normalizeWorkspacePath(cleaned),
+      content: new Uint8Array(body),
+    });
+  }
+  return results;
+}
+
+function readTarString(buf: Buffer, start: number, length: number): string {
+  const slice = buf.subarray(start, start + length);
+  const nul = slice.indexOf(0);
+  return slice.subarray(0, nul === -1 ? length : nul).toString("utf8");
+}

@@ -1272,7 +1272,7 @@ describe("Railway computers", () => {
         ]),
       );
       expect(exported).toHaveLength(2);
-      expect(Sandbox.connect).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(Sandbox.connect).mock.calls.length).toBeLessThanOrEqual(2);
     } finally {
       stopBrowsers.mockRestore();
       await rm(directory, { recursive: true, force: true });
@@ -1525,6 +1525,124 @@ describe("Railway computers", () => {
       );
     } finally {
       stopBrowsers.mockRestore();
+    }
+  });
+
+  it("reuses cached Sandbox.connect handles across exec calls and evicts on destroy", async () => {
+    const fresh = new RailwaySandboxProvider({ token: "test", environmentId: "environment" });
+    sandbox.exec.mockResolvedValue({ exitCode: 0, stdout: "ok", stderr: "" });
+    for await (const _ of fresh.execute(computer, { argv: ["echo", "1"] }, ctx));
+    for await (const _ of fresh.execute(computer, { argv: ["echo", "2"] }, ctx));
+    expect(Sandbox.connect).toHaveBeenCalledTimes(1);
+    await fresh.destroy(computer, ctx);
+    for await (const _ of fresh.execute(computer, { argv: ["echo", "3"] }, ctx));
+    expect(Sandbox.connect).toHaveBeenCalledTimes(3);
+  });
+
+  it("boots from a base checkpoint when present, or falls back and captures it after prepare", async () => {
+    const checkpointed = new RailwaySandboxProvider({
+      token: "test",
+      environmentId: "environment",
+      baseCheckpoint: "rakazo-desktop-test",
+    });
+    const checkpointMock = vi.fn().mockResolvedValue({ key: "rakazo-desktop-test" });
+    const withCheckpoint = { ...sandbox, checkpoint: checkpointMock };
+    // First boot: checkpoint missing -> falls back to blank sandbox, then captures on prepare().
+    vi.mocked(Sandbox.create)
+      .mockRejectedValueOnce(
+        new SandboxNotFoundError({ id: "rakazo-desktop-test", environmentId: "environment" }),
+      )
+      .mockResolvedValueOnce(withCheckpoint as unknown as Sandbox);
+    vi.mocked(Sandbox.connect).mockResolvedValue(withCheckpoint as unknown as Sandbox);
+    sandbox.exec.mockResolvedValue({ exitCode: 0, stdout: "RAKAZO_TAR_OK\n", stderr: "" });
+
+    const ref1 = await checkpointed.provision({ botId: "bot", homePath: "/unused" }, ctx);
+    expect(Sandbox.create).toHaveBeenNthCalledWith(1, "rakazo-desktop-test", expect.any(Object));
+    expect(Sandbox.create).toHaveBeenNthCalledWith(2, expect.any(Object));
+    await checkpointed.prepare(ref1, ctx);
+    expect(checkpointMock).toHaveBeenCalledWith("rakazo-desktop-test");
+
+    // Second boot: checkpoint exists -> boots directly from checkpoint and does not re-capture.
+    checkpointMock.mockClear();
+    vi.mocked(Sandbox.create).mockResolvedValueOnce(withCheckpoint as unknown as Sandbox);
+    const ref2 = await checkpointed.provision({ botId: "bot", homePath: "/unused" }, ctx);
+    await checkpointed.prepare(ref2, ctx);
+    expect(checkpointMock).not.toHaveBeenCalled();
+  });
+
+  it("streams workspace restore and export via compressed tar when tar is available", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "rakazo-railway-tar-"));
+    const tempFiles = new Map<string, Uint8Array>();
+    const tarProvider = new RailwaySandboxProvider({ token: "test", environmentId: "environment" });
+    const stopBrowsers = vi.spyOn(LinuxDesktop.prototype, "stopBrowsers").mockResolvedValue();
+    sandbox.files.write.mockImplementation(async (filePath: string, data: Uint8Array | string) => {
+      const bytes =
+        typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+      if (filePath.startsWith("/tmp/")) {
+        await writeFile(filePath, bytes);
+        tempFiles.set(filePath, bytes);
+        return;
+      }
+      const target = filePath.replace("/home/rakazo", directory);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, bytes);
+    });
+    sandbox.files.read.mockImplementation(async (filePath: string) => {
+      if (filePath.startsWith("/tmp/")) return new Uint8Array(await readFile(filePath));
+      return new Uint8Array(await readFile(filePath.replace("/home/rakazo", directory)));
+    });
+    sandbox.exec.mockImplementation(async (command: string) => {
+      if (command.includes("rakazo-prepare.lock")) {
+        return { exitCode: 0, stdout: "RAKAZO_TAR_OK\n", stderr: "" };
+      }
+      if (command.startsWith("chmod ")) {
+        return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (
+        command.includes("find . -regextype") ||
+        command.includes("tar -xzf") ||
+        command.includes("tar -czf") ||
+        command.startsWith("rm -f ")
+      ) {
+        const rewritten = command
+          .replaceAll("/home/rakazo", directory)
+          .replaceAll(
+            "find . -regextype posix-extended",
+            process.platform === "darwin" ? "find -E ." : "find . -regextype posix-extended",
+          );
+        const result = await promisify(execFile)("bash", ["-c", rewritten]);
+        return { ...result, exitCode: 0, timedOut: false };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    try {
+      await tarProvider.prepare(computer, ctx);
+      const longPath = `.browser-profiles/bot/${"nested-dir-segment/".repeat(6)}cookies.bin`;
+      const inputFiles = Array.from({ length: 12 }, (_, i) => ({
+        path: i === 0 ? longPath : `dir/file-${i}.txt`,
+        executable: i === 1,
+        content: Uint8Array.from([i, 255 - i, 42]),
+      }));
+      async function* stream() {
+        for (const f of inputFiles) yield f;
+      }
+      sandbox.files.write.mockClear();
+      await tarProvider.importWorkspace(computer, stream(), ctx);
+      // 12 files uploaded in 1 compressed tar archive instead of 12 individual writes!
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+
+      sandbox.files.read.mockClear();
+      const exported = [];
+      for await (const file of tarProvider.exportWorkspace(computer, ctx)) exported.push(file);
+      // 12 files exported in 1 compressed tar archive instead of 12 individual reads!
+      expect(sandbox.files.read).toHaveBeenCalledTimes(1);
+      expect(exported).toHaveLength(12);
+      expect(exported).toEqual(expect.arrayContaining(inputFiles));
+    } finally {
+      stopBrowsers.mockRestore();
+      for (const p of tempFiles.keys()) await rm(p, { force: true }).catch(() => {});
+      await rm(directory, { recursive: true, force: true });
     }
   });
 });
